@@ -28,7 +28,9 @@ I am an experienced full-stack developer who is new to Rust.
 - `unicode-bidi` to order Arabic text, which egui cannot do
 - `arboard` for the clipboard, only through `clipboard::copy()`. Do not use egui's `copy_text()`:
   without its clipboard feature it silently copies nothing
-- `rfd` for the save dialog
+- `rfd` for the save dialog and message boxes
+- `windows-sys` for the global hotkey and for printing from the release build
+- `tray-icon` for the tray icon
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
 - `anyhow` for errors
@@ -36,7 +38,8 @@ I am an experienced full-stack developer who is new to Rust.
 ## Commands
 
 ```
-cargo run                        # select an area, then translate it there, copy its text or save it
+cargo run                        # wait in the background: Ctrl+Alt+T selects an area, Quit is in the tray
+cargo run -- --select            # select an area once, now
 cargo run -- path/to/image.png   # OCR and translate an image file, no window
 cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
 cargo test                       # all tests (tests/capture.rs needs a real screen)
@@ -64,6 +67,7 @@ src/
   lib.rs         declares the modules
   ocr.rs         image -> text
   capture.rs     screen -> image, image + rectangle -> PNG (milestone 2)
+  background.rs  hotkey and tray icon; starts the selection as a new process (milestone 5)
   select.rs      window: image -> rectangle and action, chosen with the mouse (milestone 4)
   popup.rs       the card with the translation, inside that window (milestone 5)
   clipboard.rs   text -> system clipboard (milestone 5)
@@ -72,6 +76,12 @@ src/
 ```
 
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
+- The background process starts itself again with `--select` for each selection, so a crash there does
+  not stop the hotkey. It opens in about 0.3 seconds in the release build.
+- The hotkey is the `HOTKEY` constant in `background.rs`.
+- The release build has no console. Errors go to a message box, except for an image file, which prints
+  to the terminal that started it. PowerShell and cmd do not wait for it, so the prompt can come first.
+- Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
   `select` the OCR and translation functions as `Tasks`.
 - `select` uses `popup`, and both use `arabic`. `popup` also uses `clipboard`.
@@ -133,7 +143,8 @@ Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
 - [x] 4. Select the area with the mouse on a dimmed capture of the primary monitor (not a transparent
       window). Part A: selection that can be moved and resized. Part B: toolbar with Translate,
       Copy text, Save PNG and Cancel
-- [ ] 5. Part A: the translation in a card on the selection, with copy buttons. Part B: global hotkey
+- [x] 5. Part A: the translation in a card on the selection, with copy buttons. Part B: background
+      process with a global hotkey and a tray icon
 
 ## Code rules
 

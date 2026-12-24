@@ -1,36 +1,98 @@
+// The debug build keeps its console, to show messages and panics.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ocr_translator::{
-    capture, clipboard, ocr,
+    background, capture, clipboard, ocr,
     select::{self, Action, Region, Tasks},
     translate::{self, Language},
 };
+use rfd::MessageLevel;
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use xcap::image::RgbaImage;
 
-fn main() -> Result<()> {
+/// What the program does, chosen by its arguments.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// Waits for the hotkey.
+    Background,
+    /// Opens the selection once.
+    Select,
+    Image(PathBuf),
+}
+
+fn main() -> ExitCode {
+    let arguments = parse_arguments(std::env::args_os().skip(1));
+    // The other modes have no use for a terminal, and would stop when it closes.
+    let uses_terminal = !matches!(arguments, Ok((Mode::Background | Mode::Select, _)));
+    if uses_terminal {
+        attach_to_terminal();
+    }
+    match arguments.and_then(|(mode, lang)| run(mode, lang)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            if !uses_terminal {
+                show_message(MessageLevel::Error, &format!("{error:#}"));
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, String)> {
     let mut lang = "eng".to_string();
-    let mut image_path = None;
-    let mut args = std::env::args_os().skip(1);
+    let mut mode = Mode::Background;
     while let Some(arg) = args.next() {
         if arg == "--lang" {
             let value = args
                 .next()
                 .context("--lang needs a language code, such as eng")?;
             lang = value.to_string_lossy().into_owned();
-        } else if image_path.is_none() {
-            image_path = Some(PathBuf::from(arg));
+        } else if mode != Mode::Background || (arg != "--select" && is_option(&arg)) {
+            bail!("usage: ocr-translator [--lang <code>] [--select | <image>]");
+        } else if arg == "--select" {
+            mode = Mode::Select;
         } else {
-            bail!("usage: ocr-translator [--lang <code>] [image]");
+            mode = Mode::Image(PathBuf::from(arg));
         }
     }
-    let source = translate::source_language(&lang)?;
+    Ok((mode, lang))
+}
 
-    match image_path {
-        Some(path) => translate_file(path, &lang, source),
-        None => select_on_screen(lang, source),
+fn is_option(arg: &OsStr) -> bool {
+    arg.to_string_lossy().starts_with("--")
+}
+
+fn run(mode: Mode, lang: String) -> Result<()> {
+    // Checked in every mode, so that a wrong code is reported before the hotkey is pressed.
+    let source = translate::source_language(&lang)?;
+    match mode {
+        Mode::Background => background::run(&lang),
+        Mode::Select => select_on_screen(lang, source),
+        Mode::Image(path) => translate_file(path, &lang, source),
     }
+}
+
+/// The release build has no console, so it prints to the terminal that started it, if any.
+fn attach_to_terminal() {
+    // SAFETY: the call has no requirements. It fails, harmlessly, when there is no terminal or
+    // when the program already has a console.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Shows a message box, for the modes that have no terminal.
+fn show_message(level: MessageLevel, text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(level)
+        .set_title("OCR Translator")
+        .set_description(text)
+        .show();
 }
 
 /// Prints the text of an image file and its translation.
@@ -77,7 +139,7 @@ fn crop(screen: &RgbaImage, region: Region) -> Result<Vec<u8>> {
 
 fn copy_text(text: &str) -> Result<()> {
     if text.is_empty() {
-        eprintln!("no text found");
+        show_message(MessageLevel::Info, "No text found");
         return Ok(());
     }
     clipboard::copy(text)?;
@@ -99,4 +161,41 @@ fn save_png(image: &[u8]) -> Result<()> {
     std::fs::write(&path, image).with_context(|| format!("could not write {}", path.display()))?;
     eprintln!("saved {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<(Mode, String)> {
+        parse_arguments(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn arguments_choose_the_mode() {
+        let eng = || "eng".to_string();
+        assert_eq!(parse(&[]).unwrap(), (Mode::Background, eng()));
+        assert_eq!(parse(&["--select"]).unwrap(), (Mode::Select, eng()));
+        assert_eq!(
+            parse(&["a.png"]).unwrap(),
+            (Mode::Image("a.png".into()), eng())
+        );
+        assert_eq!(
+            parse(&["--select", "--lang", "fra"]).unwrap(),
+            (Mode::Select, "fra".to_string())
+        );
+    }
+
+    #[test]
+    fn wrong_arguments_are_errors() {
+        for args in [
+            &["--lang"][..],
+            &["--selct"],
+            &["a.png", "b.png"],
+            &["--select", "a.png"],
+            &["a.png", "--select"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
 }

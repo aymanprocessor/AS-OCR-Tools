@@ -1,9 +1,13 @@
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Write};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+
+/// The Windows flag that starts a command-line program without a console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Runs Tesseract on the bytes of an image file and returns the text it finds.
 ///
@@ -43,6 +47,7 @@ fn start_tesseract(lang: &str) -> io::Result<Child> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
     };
     match (
