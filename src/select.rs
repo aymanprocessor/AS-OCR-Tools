@@ -81,7 +81,7 @@ pub struct Region {
 type Translate = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 type TranslateBubble = Box<dyn Fn(Region, &dyn Fn() -> bool) -> Result<String> + Send + Sync>;
-type CorrectBubble =
+pub type CorrectBubble =
     Box<dyn Fn(Region, &str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + Sync>;
 
 /// The work behind the two translate buttons. It runs in a background thread.
@@ -89,8 +89,9 @@ type CorrectBubble =
 /// The bubble functions also receive a function that tells whether the result is still needed.
 pub struct Tasks {
     pub translate_bubble: TranslateBubble,
-    /// Receives the first translation, and returns a better one if it finds one.
-    pub correct_bubble: CorrectBubble,
+    /// Receives the first translation, and returns a better one if it finds one. Without it the
+    /// first translation is not checked.
+    pub correct_bubble: Option<CorrectBubble>,
     pub read_text: Box<dyn Fn(Region) -> Result<String> + Send + Sync>,
     pub translate: Translate,
 }
@@ -259,7 +260,12 @@ impl Selector<'_> {
                 move |is_open| {
                     check_font().and_then(|()| (first.translate_bubble)(region, is_open))
                 },
-                move |text, is_open| (second.correct_bubble)(region, text, is_open),
+                self.tasks.correct_bubble.is_some().then_some(
+                    move |text: &str, is_open: &dyn Fn() -> bool| match &second.correct_bubble {
+                        Some(correct) => correct(region, text, is_open),
+                        None => Ok(None),
+                    },
+                ),
             ),
         });
     }
@@ -759,7 +765,7 @@ mod tests {
                 }),
                 translate: Box::new(|text| Ok(text.to_owned())),
                 translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
-                correct_bubble: Box::new(|_, _, _| Ok(None)),
+                correct_bubble: None,
             }),
             font_error: None,
             text_size: 18.0,

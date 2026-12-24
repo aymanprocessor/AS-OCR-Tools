@@ -38,7 +38,7 @@ I am an experienced full-stack developer who is new to Rust.
 - `arboard` for the clipboard, only through `clipboard::copy()`. Do not use egui's `copy_text()`:
   without its clipboard feature it silently copies nothing
 - `rfd` for the save dialog and message boxes
-- `windows-sys` for the global hotkey and for printing from the release build
+- `windows-sys` for the global hotkey, for starting with Windows and for printing from the release build
 - `tray-icon` for the tray icon
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
@@ -49,9 +49,9 @@ I am an experienced full-stack developer who is new to Rust.
 ```
 cargo run                        # wait in the background: Ctrl+Alt+T selects an area, Settings and Quit are in the tray
 cargo run -- --select            # select an area once, now
-cargo run -- --settings          # font and size of the translation
+cargo run -- --settings          # open the settings window
 cargo run -- path/to/image.png   # OCR and translate an image file, no window
-cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
+cargo run -- --lang fra image.png  # source language: eng, fra, deu or spa, instead of the one in the settings
 cargo test                       # all tests (tests/capture.rs needs a real screen)
 cargo test <name>                # tests whose name contains <name>
 ```
@@ -80,7 +80,9 @@ src/
   lib.rs         declares the modules
   ocr.rs         image -> text
   capture.rs     screen -> image, image + rectangle -> PNG (milestone 2)
-  background.rs  hotkey and tray icon; starts the selection as a new process (milestone 5)
+  background.rs  tray icon; starts the selection as a new process when the hotkey is pressed (milestone 5)
+  hotkey.rs      the global hotkey: its text, and registering it with Windows
+  startup.rs     starts the program with Windows (registry)
   select.rs      window: image -> rectangle and action, chosen with the mouse (milestone 4)
   popup.rs       the card with the translation, inside that window (milestone 5)
   settings.rs    what the user can change, and the file that keeps it
@@ -95,19 +97,27 @@ src/
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
 - The background process starts itself again with `--select` for each selection, so a crash there does
   not stop the hotkey. It opens in about 0.3 seconds in the release build.
-- The hotkey is the `HOTKEY` constant in `background.rs`.
+- The default hotkey is in `hotkey.rs`. The background process reads the settings again every second,
+  so a new hotkey works without a restart. If another program uses it, a message says so and the
+  tray icon stays.
+- Windows hides the hotkeys of other programs from the settings window, so pressing one there does
+  nothing. Only Reset can show "already used".
 - The release build has no console. Errors go to a message box, except for an image file, which prints
   to the terminal that started it. PowerShell and cmd do not wait for it, so the prompt can come first.
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
   `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
-- `select` uses `popup` and `settings`. `popup` uses `clipboard`. `settings_window` uses `settings` and
+- `select` uses `popup` and `settings`. `popup` uses `clipboard`. `settings_window` uses `settings`, `hotkey`, `startup`, `ocr` and
   `popup`, for the size of the preview. All windows use `theme`, and Arabic text goes through `arabic`.
 - Every color is in `theme.rs`. Do not write a color in another module, except the white and black of
   the selection on the captured screen.
 - The settings window saves each change at once, so it has no Save button.
 - The settings are in `%LOCALAPPDATA%\OCR Translator\settings.json`. Each selection is a new process,
   so it reads them again. A wrong or missing value becomes the default and is not an error.
+- "Launch at startup" is only in the registry (`HKCU\...\Run`), not in that file. It holds the path of
+  the program, so it must be turned on again after the program moves. Task Manager can block it
+  without the settings window knowing.
+- `--lang` wins over the source language in the settings.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
   and its channel, so a late result is ignored. The work on a bubble also stops, and Ollama with it.
   A text translation still runs to its end in Ollama.
@@ -147,6 +157,7 @@ src/
 - `bubble::translate()` sends the image to `translategemma:4b`. `bubble::correct()` lets the model read
   the text (English to English), translates that, translates both results back, and keeps the first
   one unless the second is at least 0.10 closer (`MIN_GAIN`).
+- "Automatic correction" in the settings turns the check off: `Tasks::correct_bubble` is then `None`.
 - The check must never make the first translation disappear: if it fails, the card shows no error.
 - The text that the model reads is not exact, so the card has no "Copy original".
 - An answer stops at 300 tokens or when it repeats itself.

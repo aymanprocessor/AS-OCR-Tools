@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use ocr_translator::{
     background, bubble, capture, clipboard, ocr,
-    select::{self, Action, Region, Tasks},
+    select::{self, Action, CorrectBubble, Region, Tasks},
     settings::Settings,
     settings_window,
     translate::{self, Language},
@@ -25,7 +25,7 @@ enum Mode {
     Background,
     /// Opens the selection once.
     Select,
-    /// Changes the font of the translation.
+    /// Changes the settings.
     Settings,
     Image(PathBuf),
 }
@@ -52,15 +52,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, String)> {
-    let mut lang = "eng".to_string();
+/// Returns the mode, and the source language if there is one.
+fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, Option<String>)> {
+    let mut lang = None;
     let mut mode = Mode::Background;
     while let Some(arg) = args.next() {
         if arg == "--lang" {
             let value = args
                 .next()
                 .context("--lang needs a language code, such as eng")?;
-            lang = value.to_string_lossy().into_owned();
+            lang = Some(value.to_string_lossy().into_owned());
         } else if mode != Mode::Background
             || (is_option(&arg) && arg != "--select" && arg != "--settings")
         {
@@ -80,12 +81,18 @@ fn is_option(arg: &OsStr) -> bool {
     arg.to_string_lossy().starts_with("--")
 }
 
-fn run(mode: Mode, lang: String) -> Result<()> {
+fn run(mode: Mode, chosen_lang: Option<String>) -> Result<()> {
+    let settings = Settings::load();
+    let lang = chosen_lang
+        .clone()
+        .unwrap_or_else(|| settings.language.to_owned());
     // Checked in every mode, so that a wrong code is reported before the hotkey is pressed.
     let source = translate::source_language(&lang)?;
     match mode {
-        Mode::Background => background::run(&lang),
-        Mode::Select => select_on_screen(lang, source),
+        Mode::Background => background::run(chosen_lang.as_deref(), |error| {
+            show_message(MessageLevel::Error, error);
+        }),
+        Mode::Select => select_on_screen(lang, source, &settings),
         Mode::Settings => settings_window::show(),
         Mode::Image(path) => translate_file(path, &lang, source),
     }
@@ -122,7 +129,7 @@ fn translate_file(path: PathBuf, lang: &str, source: Language) -> Result<()> {
     Ok(())
 }
 
-fn select_on_screen(lang: String, source: Language) -> Result<()> {
+fn select_on_screen(lang: String, source: Language, settings: &Settings) -> Result<()> {
     let screen = Arc::new(capture::capture_screen()?);
     // A failure is not reported here: the translation itself will show it.
     std::thread::spawn(translate::preload);
@@ -137,14 +144,15 @@ fn select_on_screen(lang: String, source: Language) -> Result<()> {
             let screen = screen.clone();
             move |region, is_needed| bubble::translate(&crop(&screen, region)?, source, is_needed)
         }),
-        correct_bubble: Box::new({
+        correct_bubble: settings.correct.then(|| {
             let screen = screen.clone();
-            move |region, first, is_needed| {
+            let correct: CorrectBubble = Box::new(move |region, first, is_needed| {
                 bubble::correct(&crop(&screen, region)?, first, source, is_needed)
-            }
+            });
+            correct
         }),
     };
-    let Some((action, region)) = select::select_region(&screen, tasks, &Settings::load())? else {
+    let Some((action, region)) = select::select_region(&screen, tasks, settings)? else {
         return Ok(());
     };
 
@@ -189,23 +197,22 @@ fn save_png(image: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<(Mode, String)> {
+    fn parse(args: &[&str]) -> Result<(Mode, Option<String>)> {
         parse_arguments(args.iter().map(OsString::from))
     }
 
     #[test]
     fn arguments_choose_the_mode() {
-        let eng = || "eng".to_string();
-        assert_eq!(parse(&[]).unwrap(), (Mode::Background, eng()));
-        assert_eq!(parse(&["--select"]).unwrap(), (Mode::Select, eng()));
-        assert_eq!(parse(&["--settings"]).unwrap(), (Mode::Settings, eng()));
+        assert_eq!(parse(&[]).unwrap(), (Mode::Background, None));
+        assert_eq!(parse(&["--select"]).unwrap(), (Mode::Select, None));
+        assert_eq!(parse(&["--settings"]).unwrap(), (Mode::Settings, None));
         assert_eq!(
             parse(&["a.png"]).unwrap(),
-            (Mode::Image("a.png".into()), eng())
+            (Mode::Image("a.png".into()), None)
         );
         assert_eq!(
             parse(&["--select", "--lang", "fra"]).unwrap(),
-            (Mode::Select, "fra".to_string())
+            (Mode::Select, Some("fra".to_string()))
         );
     }
 

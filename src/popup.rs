@@ -45,7 +45,7 @@ pub struct Popup {
 pub enum Kind {
     /// Text that OCR has read.
     Text,
-    /// The image itself. The translation is then checked in the background.
+    /// The image itself.
     Bubble,
 }
 
@@ -58,7 +58,8 @@ struct Copied {
 
 enum Update {
     Original(String),
-    Translation(String),
+    /// The first translation, and whether a check follows.
+    Translation(String, Check),
     /// A better translation, or `None` to keep the one on the card.
     Checked(Option<String>),
     Error(String),
@@ -97,7 +98,7 @@ impl Popup {
                     return Ok(Update::Error("No text found".to_owned()));
                 }
                 send(Update::Original(text.clone()));
-                translate(&text).map(Update::Translation)
+                translate(&text).map(|text| Update::Translation(text, Check::None))
             });
             send(result.unwrap_or_else(|error| Update::Error(format!("{error:#}"))));
         })
@@ -105,10 +106,13 @@ impl Popup {
 
     /// Runs `translate` and then `correct` in a background thread. `correct` receives the first
     /// translation and returns a better one, if any. Both can ask whether the card still exists.
+    /// Without `correct` the first translation stays.
     pub fn start_bubble(
         ctx: &egui::Context,
         translate: impl FnOnce(&dyn Fn() -> bool) -> Result<String> + Send + 'static,
-        correct: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
+        correct: Option<
+            impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
+        >,
     ) -> Self {
         Self::spawn(ctx, Kind::Bubble, State::Translating, |send, is_open| {
             let first = match translate(is_open) {
@@ -118,7 +122,10 @@ impl Popup {
                 Ok(text) => text,
                 Err(error) => return send(Update::Error(format!("{error:#}"))),
             };
-            send(Update::Translation(first.clone()));
+            let Some(correct) = correct else {
+                return send(Update::Translation(first, Check::None));
+            };
+            send(Update::Translation(first.clone(), Check::Running));
             // The first translation is still good when the check fails, so the card shows no
             // error.
             send(Update::Checked(correct(&first, is_open).unwrap_or(None)));
@@ -221,11 +228,7 @@ impl Popup {
                     self.original = Some(text);
                     self.state = State::Translating;
                 }
-                Ok(Update::Translation(translation)) => {
-                    let check = match self.kind {
-                        Kind::Text => Check::None,
-                        Kind::Bubble => Check::Running,
-                    };
+                Ok(Update::Translation(translation, check)) => {
                     self.state = State::Done {
                         translation,
                         text: None,
@@ -545,7 +548,11 @@ mod tests {
         correct: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
     ) -> (String, Check) {
         let ctx = egui::Context::default();
-        let popup = wait(Popup::start_bubble(&ctx, |_| Ok("first".into()), correct));
+        let popup = wait(Popup::start_bubble(
+            &ctx,
+            |_| Ok("first".into()),
+            Some(correct),
+        ));
         assert_eq!(popup.original, None);
         match popup.state {
             State::Done {
@@ -577,10 +584,10 @@ mod tests {
         let mut popup = Popup::start_bubble(
             &egui::Context::default(),
             |_| Ok("first".into()),
-            move |_, _| {
+            Some(move |_: &str, _: &dyn Fn() -> bool| {
                 let _ = wait.recv();
                 Ok(None)
-            },
+            }),
         );
         while matches!(popup.state, State::Translating) {
             thread::sleep(Duration::from_millis(1));
@@ -594,19 +601,28 @@ mod tests {
     }
 
     #[test]
+    fn card_without_a_check_ends_with_the_first_translation() {
+        let never = false.then_some(|_: &str, _: &dyn Fn() -> bool| Ok(None));
+        let popup = Popup::start_bubble(&egui::Context::default(), |_| Ok("first".into()), never);
+        let update = popup.updates.recv().unwrap();
+        assert!(matches!(update, Update::Translation(text, Check::None) if text == "first"));
+        assert!(popup.updates.recv().is_err(), "there is no second update");
+    }
+
+    #[test]
     fn closing_the_card_stops_the_check() {
         let (sender, seen) = mpsc::channel();
         let popup = Popup::start_bubble(
             &egui::Context::default(),
             |_| Ok("first".into()),
-            move |_, is_open| {
+            Some(move |_: &str, is_open: &dyn Fn() -> bool| {
                 let _ = sender.send(is_open());
                 while is_open() {
                     thread::sleep(Duration::from_millis(1));
                 }
                 let _ = sender.send(is_open());
                 Ok(None)
-            },
+            }),
         );
         let limit = Duration::from_secs(5);
         assert!(seen.recv_timeout(limit).unwrap());
@@ -622,11 +638,18 @@ mod tests {
             wait(Popup::start_bubble(
                 &ctx,
                 |_| anyhow::bail!("no Ollama"),
-                unused
+                Some(unused)
             ))
             .has_failed()
         );
-        assert!(wait(Popup::start_bubble(&ctx, |_| Ok(String::new()), unused)).has_failed());
+        assert!(
+            wait(Popup::start_bubble(
+                &ctx,
+                |_| Ok(String::new()),
+                Some(unused)
+            ))
+            .has_failed()
+        );
     }
 
     #[test]

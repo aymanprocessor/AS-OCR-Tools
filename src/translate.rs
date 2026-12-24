@@ -17,7 +17,7 @@ const TOO_LONG: &str = "the text is too long to translate; select a smaller area
 /// A language, named the way the TranslateGemma prompt expects.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Language {
-    pub(crate) name: &'static str,
+    pub name: &'static str,
     pub(crate) code: &'static str,
 }
 
@@ -26,17 +26,28 @@ pub(crate) const ARABIC: Language = Language {
     code: "ar",
 };
 
+/// The languages to translate from, by their Tesseract code. The first one is the default.
+pub const SOURCES: [(&str, Language); 4] = [
+    ("eng", language("English", "en")),
+    ("fra", language("French", "fr")),
+    ("deu", language("German", "de")),
+    ("spa", language("Spanish", "es")),
+];
+
+const fn language(name: &'static str, code: &'static str) -> Language {
+    Language { name, code }
+}
+
 /// Finds the source language for a Tesseract code such as `eng`.
 pub fn source_language(tesseract_code: &str) -> Result<Language> {
-    let (name, code) = match tesseract_code {
-        "eng" => ("English", "en"),
-        "fra" => ("French", "fr"),
-        "deu" => ("German", "de"),
-        "spa" => ("Spanish", "es"),
-        "ara" => bail!("the translation is always into Arabic, so the source cannot be ara"),
-        other => bail!("unsupported language {other}; use eng, fra, deu or spa"),
-    };
-    Ok(Language { name, code })
+    if tesseract_code == "ara" {
+        bail!("the translation is always into Arabic, so the source cannot be ara");
+    }
+    SOURCES
+        .into_iter()
+        .find(|(code, _)| *code == tesseract_code)
+        .map(|(_, language)| language)
+        .with_context(|| format!("unsupported language {tesseract_code}; use eng, fra, deu or spa"))
 }
 
 /// Loads the model into memory, so that the first translation does not wait for it.

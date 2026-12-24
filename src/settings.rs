@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::arabic;
+use crate::hotkey::Hotkey;
+use crate::{arabic, translate};
 
 /// A font that comes with Windows or Office and has Arabic letters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,6 +47,12 @@ pub struct Settings {
     pub font: Font,
     /// In points.
     pub size: f32,
+    /// Opens the selection from any program.
+    pub hotkey: Hotkey,
+    /// Whether the translation of a bubble is checked in the background.
+    pub correct: bool,
+    /// The Tesseract code of the language to translate from.
+    pub language: &'static str,
 }
 
 impl Default for Settings {
@@ -53,6 +60,9 @@ impl Default for Settings {
         Self {
             font: FONTS[0],
             size: DEFAULT_SIZE,
+            hotkey: Hotkey::default(),
+            correct: true,
+            language: translate::SOURCES[0].0,
         }
     }
 }
@@ -60,9 +70,13 @@ impl Default for Settings {
 impl Settings {
     /// Reads the saved settings. What is missing or wrong gets its default value.
     pub fn load() -> Self {
-        path()
-            .and_then(|path| Ok(std::fs::read_to_string(path)?))
-            .map_or_else(|_| Self::default(), |text| Self::parse(&text))
+        Self::read().unwrap_or_default()
+    }
+
+    /// Like `load()`, but `None` when there is no file or when it cannot be read.
+    pub fn read() -> Option<Self> {
+        let text = std::fs::read_to_string(path().ok()?).ok()?;
+        Some(Self::parse(&text))
     }
 
     fn parse(text: &str) -> Self {
@@ -76,11 +90,27 @@ impl Settings {
             size: saved["size"]
                 .as_f64()
                 .map_or(default.size, |size| (size as f32).clamp(MIN_SIZE, MAX_SIZE)),
+            hotkey: saved["hotkey"]
+                .as_str()
+                .and_then(Hotkey::parse)
+                .unwrap_or(default.hotkey),
+            correct: saved["correct"].as_bool().unwrap_or(default.correct),
+            language: translate::SOURCES
+                .into_iter()
+                .map(|(code, _)| code)
+                .find(|code| saved["language"] == *code)
+                .unwrap_or(default.language),
         }
     }
 
     fn to_json(self) -> Value {
-        json!({ "font": self.font.name, "size": self.size })
+        json!({
+            "font": self.font.name,
+            "size": self.size,
+            "hotkey": self.hotkey.to_string(),
+            "correct": self.correct,
+            "language": self.language,
+        })
     }
 
     pub fn save(self) -> Result<()> {
@@ -125,6 +155,9 @@ mod tests {
         let settings = Settings {
             font: FONTS[4],
             size: 25.0,
+            hotkey: Hotkey::parse("Alt+Shift+F2").unwrap(),
+            correct: false,
+            language: "spa",
         };
         assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);
     }
@@ -142,7 +175,14 @@ mod tests {
 
     #[test]
     fn wrong_values_get_their_default() {
-        for text in ["", "{", "[]", "{}", r#"{"font":"Comic Sans","size":"big"}"#] {
+        for text in [
+            "",
+            "{",
+            "[]",
+            "{}",
+            r#"{"font":"Comic Sans","size":"big"}"#,
+            r#"{"hotkey":"T","correct":"no","language":"ara"}"#,
+        ] {
             assert_eq!(Settings::parse(text), Settings::default(), "{text}");
         }
         let half = Settings::parse(r#"{"font":"Tahoma","size":null}"#);
@@ -159,7 +199,7 @@ mod tests {
     fn removed_font_falls_back_to_the_default() {
         let settings = Settings {
             font: font("Removed", "no such font.ttf"),
-            size: DEFAULT_SIZE,
+            ..Settings::default()
         };
         assert_eq!(
             settings.load_font().unwrap(),
