@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ocr_translator::{
-    background, capture, clipboard, ocr,
+    background, bubble, capture, clipboard, ocr,
     select::{self, Action, Region, Tasks},
     translate::{self, Language},
 };
@@ -121,6 +121,16 @@ fn select_on_screen(lang: String, source: Language) -> Result<()> {
             move |region| ocr::extract_text(&crop(&screen, region)?, &lang)
         }),
         translate: Box::new(move |text| translate::translate(text, source)),
+        translate_bubble: Box::new({
+            let screen = screen.clone();
+            move |region, is_needed| bubble::translate(&crop(&screen, region)?, source, is_needed)
+        }),
+        correct_bubble: Box::new({
+            let screen = screen.clone();
+            move |region, first, is_needed| {
+                bubble::correct(&crop(&screen, region)?, first, source, is_needed)
+            }
+        }),
     };
     let Some((action, region)) = select::select_region(&screen, tasks)? else {
         return Ok(());

@@ -9,7 +9,7 @@ use eframe::egui::{
 use xcap::image::RgbaImage;
 
 use crate::arabic;
-use crate::popup::Popup;
+use crate::popup::{Kind, Popup};
 
 /// Shortest side of a selection, in image pixels.
 const MIN_SIDE: u32 = 10;
@@ -32,8 +32,17 @@ const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 const ICON_FAMILY: &str = "icons";
 
 /// The toolbar buttons: icon, tooltip and what they do.
-const BUTTONS: [(&str, &str, Command); 4] = [
-    ("\u{e4a2}", "Translate (Enter)", Command::Translate),
+const BUTTONS: [(&str, &str, Command); 5] = [
+    (
+        "\u{e16e}",
+        "Translate bubble (Enter)",
+        Command::Translate(Kind::Bubble),
+    ),
+    (
+        "\u{e4a2}",
+        "Translate text (T)",
+        Command::Translate(Kind::Text),
+    ),
     (
         "\u{e1ca}",
         "Copy text (Ctrl+C)",
@@ -50,7 +59,7 @@ const BUTTONS: [(&str, &str, Command); 4] = [
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Command {
     /// Shows the translation on the selection. The window stays open.
-    Translate,
+    Translate(Kind),
     /// Closes the window and returns the action.
     Finish(Action),
     Cancel,
@@ -74,8 +83,17 @@ pub struct Region {
 
 type Translate = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
-/// The work behind Translate. It runs in a background thread.
+type TranslateBubble = Box<dyn Fn(Region, &dyn Fn() -> bool) -> Result<String> + Send + Sync>;
+type CorrectBubble =
+    Box<dyn Fn(Region, &str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + Sync>;
+
+/// The work behind the two translate buttons. It runs in a background thread.
+///
+/// The bubble functions also receive a function that tells whether the result is still needed.
 pub struct Tasks {
+    pub translate_bubble: TranslateBubble,
+    /// Receives the first translation, and returns a better one if it finds one.
+    pub correct_bubble: CorrectBubble,
     pub read_text: Box<dyn Fn(Region) -> Result<String> + Send + Sync>,
     pub translate: Translate,
 }
@@ -199,7 +217,7 @@ impl eframe::App for Selector<'_> {
             return;
         };
         match draw_toolbar(ui, toolbar).or_else(|| shortcut(&ctx)) {
-            Some(Command::Translate) => self.translate(&ctx, region),
+            Some(Command::Translate(kind)) => self.translate(&ctx, region, kind),
             Some(Command::Finish(action)) => {
                 *self.outcome = Some((action, region));
                 close(&ctx);
@@ -219,21 +237,29 @@ impl eframe::App for Selector<'_> {
 }
 
 impl Selector<'_> {
-    /// Starts a translation, unless the card already shows this selection.
-    fn translate(&mut self, ctx: &egui::Context, region: Region) {
-        if self.popup.as_ref().is_some_and(|popup| !popup.has_failed()) {
+    /// Starts a translation, unless the card already shows this one.
+    fn translate(&mut self, ctx: &egui::Context, region: Region, kind: Kind) {
+        let is_shown = |popup: &Popup| popup.kind() == kind && !popup.has_failed();
+        if self.popup.as_ref().is_some_and(is_shown) {
             return;
         }
-        let (tasks, font_error) = (self.tasks.clone(), self.font_error.clone());
-        let translate_tasks = tasks.clone();
-        self.popup = Some(Popup::start(
-            ctx,
-            move || match font_error {
-                Some(error) => Err(anyhow!(error)),
-                None => (tasks.read_text)(region),
-            },
-            move |text| (translate_tasks.translate)(text),
-        ));
+        let font_error = self.font_error.clone();
+        let check_font = move || font_error.map_or(Ok(()), |error| Err(anyhow!(error)));
+        let (first, second) = (self.tasks.clone(), self.tasks.clone());
+        self.popup = Some(match kind {
+            Kind::Text => Popup::start(
+                ctx,
+                move || check_font().and_then(|()| (first.read_text)(region)),
+                move |text| (second.translate)(text),
+            ),
+            Kind::Bubble => Popup::start_bubble(
+                ctx,
+                move |is_open| {
+                    check_font().and_then(|()| (first.translate_bubble)(region, is_open))
+                },
+                move |text, is_open| (second.correct_bubble)(region, text, is_open),
+            ),
+        });
     }
 
     /// Changes the selection. The translation of the old one, even if it is still on its way,
@@ -410,7 +436,9 @@ fn fonts(arabic_font: Option<Vec<u8>>) -> FontDefinitions {
 fn shortcut(ctx: &egui::Context) -> Option<Command> {
     ctx.input(|input| {
         if input.key_pressed(Key::Enter) {
-            Some(Command::Translate)
+            Some(Command::Translate(Kind::Bubble))
+        } else if input.modifiers.is_none() && input.key_pressed(Key::T) {
+            Some(Command::Translate(Kind::Text))
         // egui reports Ctrl+C as this event instead of as a key.
         } else if input.events.contains(&Event::Copy) {
             Some(Command::Finish(Action::CopyText))
@@ -452,7 +480,7 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
             .interact(rect, Id::unique(tooltip), Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
         let (background, foreground) = button_colors(
-            command == Command::Translate,
+            command == Command::Translate(Kind::Bubble),
             button.hovered(),
             button.is_pointer_button_down_on(),
         );
@@ -778,6 +806,8 @@ mod tests {
                     Ok(format!("{}", region.x))
                 }),
                 translate: Box::new(|text| Ok(text.to_owned())),
+                translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
+                correct_bubble: Box::new(|_, _, _| Ok(None)),
             }),
             font_error: None,
             texture: None,
@@ -789,7 +819,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
 
-        selector.translate(&ctx, REGION);
+        selector.translate(&ctx, REGION, Kind::Text);
         selector.set_region(Some(REGION));
         assert!(selector.popup.is_some(), "the selection did not change");
 
@@ -797,11 +827,19 @@ mod tests {
         selector.set_region(Some(other));
         assert!(selector.popup.is_none());
 
-        selector.translate(&ctx, other);
+        selector.translate(&ctx, other, Kind::Text);
         release.send(()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let popup = selector.popup.as_mut().unwrap();
         assert_eq!(popup.finished_original().as_deref(), Some("7"));
+
+        selector.translate(&ctx, other, Kind::Bubble);
+        let popup = selector.popup.as_ref().unwrap();
+        assert_eq!(
+            popup.kind(),
+            Kind::Bubble,
+            "the other button replaces the card"
+        );
     }
 
     const SCREEN: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(2048.0, 1152.0));

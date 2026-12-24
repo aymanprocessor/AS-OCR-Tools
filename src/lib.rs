@@ -1,5 +1,6 @@
 pub mod arabic;
 pub mod background;
+pub mod bubble;
 pub mod capture;
 pub mod clipboard;
 pub mod ocr;

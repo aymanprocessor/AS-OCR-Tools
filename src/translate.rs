@@ -1,23 +1,30 @@
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use ureq::Agent;
 
-const OLLAMA_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
+pub(crate) const OLLAMA_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
 const MODEL: &str = "translategemma:4b";
 const CONTEXT_LENGTH: u32 = 4096;
 /// Long, because the first request also loads the model into memory.
-const TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
+/// Lets the answer be as long as the context allows.
+const NO_LIMIT: i32 = -1;
 const TOO_LONG: &str = "the text is too long to translate; select a smaller area";
 
-/// A source language, named the way the TranslateGemma prompt expects.
+/// A language, named the way the TranslateGemma prompt expects.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Language {
-    name: &'static str,
-    code: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) code: &'static str,
 }
+
+pub(crate) const ARABIC: Language = Language {
+    name: "Arabic",
+    code: "ar",
+};
 
 /// Finds the source language for a Tesseract code such as `eng`.
 pub fn source_language(tesseract_code: &str) -> Result<Language> {
@@ -62,15 +69,35 @@ fn translate_at(url: &str, timeout: Duration, text: &str, source: Language) -> R
         return Ok(String::new());
     }
 
+    let content = prompt(&join_wrapped_lines(text), source, ARABIC);
+    let message = json!({ "role": "user", "content": content });
+    ask(url, timeout, message, NO_LIMIT, |_| true)
+}
+
+/// Sends one message to the model and returns its answer.
+///
+/// `keep_reading` sees the answer after each piece. When it returns false, the answer so far is
+/// returned and the connection closes, which also makes Ollama stop.
+pub(crate) fn ask(
+    url: &str,
+    timeout: Duration,
+    message: Value,
+    max_tokens: i32,
+    keep_reading: impl Fn(&str) -> bool,
+) -> Result<String> {
     let request = json!({
         "model": MODEL,
-        "messages": [{ "role": "user", "content": prompt(&join_wrapped_lines(text), source) }],
-        "stream": false,
+        "messages": [message],
+        "stream": true,
         // By default Ollama silently drops the start of a text that does not fit.
         // These two make it report the problem instead.
         "truncate": false,
         "shift": false,
-        "options": { "temperature": 0, "num_ctx": CONTEXT_LENGTH },
+        "options": {
+            "temperature": 0,
+            "num_ctx": CONTEXT_LENGTH,
+            "num_predict": max_tokens,
+        },
     });
 
     let mut response = agent(timeout)
@@ -78,29 +105,32 @@ fn translate_at(url: &str, timeout: Duration, text: &str, source: Language) -> R
         .send_json(&request)
         .map_err(|error| explain(error, timeout))?;
     let status = response.status().as_u16();
-    let body: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|error| explain(error, timeout))?;
 
-    if status != 200 {
-        let message = body["error"].as_str().unwrap_or("no details");
-        if status == 404 {
-            bail!("model {MODEL} not found; run: ollama pull {MODEL}");
+    // One JSON object per line. An error is a single line.
+    let mut answer = String::new();
+    for line in BufReader::new(response.body_mut().as_reader()).lines() {
+        let line = line.map_err(|error| explain(error.into(), timeout))?;
+        let part: Value =
+            serde_json::from_str(&line).context("could not read the answer from Ollama")?;
+        if status != 200 || part.get("error").is_some() {
+            let message = part["error"].as_str().unwrap_or("no details");
+            if status == 404 {
+                bail!("model {MODEL} not found; run: ollama pull {MODEL}");
+            }
+            if message.contains("exceeds the context length") {
+                bail!(TOO_LONG);
+            }
+            bail!("Ollama returned HTTP {status}: {message}");
         }
-        if message.contains("exceeds the context length") {
+        if part["done_reason"] == "length" {
             bail!(TOO_LONG);
         }
-        bail!("Ollama returned HTTP {status}: {message}");
+        answer.push_str(part["message"]["content"].as_str().unwrap_or_default());
+        if part["done"] == true || !keep_reading(&answer) {
+            return Ok(answer.trim().to_string());
+        }
     }
-    if body["done_reason"] == "length" {
-        bail!(TOO_LONG);
-    }
-
-    let translation = body["message"]["content"]
-        .as_str()
-        .context("Ollama answered without a translation")?;
-    Ok(translation.trim().to_string())
+    bail!("Ollama stopped before the end of its answer")
 }
 
 fn agent(timeout: Duration) -> Agent {
@@ -126,13 +156,24 @@ fn explain(error: ureq::Error, timeout: Duration) -> anyhow::Error {
 
 /// The prompt format from the TranslateGemma documentation, which requires the
 /// two blank lines before the text.
-fn prompt(text: &str, Language { name, code }: Language) -> String {
+pub(crate) fn prompt(text: &str, source: Language, target: Language) -> String {
+    let role = role(source, target);
+    let (source, target) = (source.name, target.name);
     format!(
-        "You are a professional {name} ({code}) to Arabic (ar) translator. \
+        "{role}\n\
+         Produce only the {target} translation, without any additional explanations or commentary. \
+         Please translate the following {source} text into {target}:\n\n\n{text}"
+    )
+}
+
+/// The first line of every TranslateGemma prompt.
+pub(crate) fn role(source: Language, target: Language) -> String {
+    let (name, code) = (source.name, source.code);
+    let (target, target_code) = (target.name, target.code);
+    format!(
+        "You are a professional {name} ({code}) to {target} ({target_code}) translator. \
          Your goal is to accurately convey the meaning and nuances of the original {name} text \
-         while adhering to Arabic grammar, vocabulary, and cultural sensitivities.\n\
-         Produce only the Arabic translation, without any additional explanations or commentary. \
-         Please translate the following {name} text into Arabic:\n\n\n{text}"
+         while adhering to {target} grammar, vocabulary, and cultural sensitivities."
     )
 }
 
@@ -155,49 +196,72 @@ fn join_wrapped_lines(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
+pub(crate) mod tests {
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread::{self, JoinHandle};
 
     use super::*;
 
-    const ENGLISH: Language = Language {
+    pub(crate) const ENGLISH: Language = Language {
         name: "English",
         code: "en",
     };
 
     /// Answers one request like Ollama would, and returns the request body.
     fn fake_ollama(status: u16, answer: Value) -> (String, JoinHandle<Value>) {
+        let (url, server) = fake_answers(status, vec![answer]);
+        (url, thread::spawn(move || server.join().unwrap().remove(0)))
+    }
+
+    /// The last line of a successful answer.
+    pub(crate) fn done(content: &str) -> Value {
+        json!({ "message": { "content": content }, "done": true, "done_reason": "stop" })
+    }
+
+    /// Answers one request with each of `answers`, and returns the request bodies.
+    pub(crate) fn fake_answers(
+        status: u16,
+        answers: Vec<Value>,
+    ) -> (String, JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let mut reader = BufReader::new(listener.accept().unwrap().0);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let line = line.trim().to_lowercase();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(value) = line.strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-
-            let answer = answer.to_string();
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
-                answer.len()
-            )
-            .unwrap();
-            serde_json::from_slice(&body).unwrap()
+            answers
+                .into_iter()
+                .map(|answer| {
+                    let mut reader = BufReader::new(listener.accept().unwrap().0);
+                    let request = read_request(&mut reader);
+                    let answer = answer.to_string();
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .unwrap();
+                    request
+                })
+                .collect()
         });
         (url, server)
+    }
+
+    fn read_request(reader: &mut impl BufRead) -> Value {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim().to_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     /// The error message for one answer from the fake server.
@@ -251,24 +315,21 @@ mod tests {
     #[test]
     fn prompt_matches_the_documented_format() {
         assert_eq!(
-            prompt("Hello", ENGLISH),
+            prompt("Hello", ENGLISH, ARABIC),
             "You are a professional English (en) to Arabic (ar) translator. Your goal is to accurately convey the meaning and nuances of the original English text while adhering to Arabic grammar, vocabulary, and cultural sensitivities.\nProduce only the Arabic translation, without any additional explanations or commentary. Please translate the following English text into Arabic:\n\n\nHello"
         );
     }
 
     #[test]
     fn sends_the_whole_text_in_one_request() {
-        let (url, server) = fake_ollama(
-            200,
-            json!({ "message": { "content": " مرحبا \n" }, "done_reason": "stop" }),
-        );
+        let (url, server) = fake_ollama(200, done(" مرحبا \n"));
         let text = "The file was\nsaved.\n\nFile\nEdit";
         assert_eq!(translate_at(&url, TIMEOUT, text, ENGLISH).unwrap(), "مرحبا");
 
         let request = server.join().unwrap();
         let content = request["messages"][0]["content"].as_str().unwrap();
         assert!(content.ends_with(":\n\n\nThe file was saved.\n\nFile\nEdit"));
-        assert_eq!(request["stream"], false);
+        assert_eq!(request["options"]["num_predict"], NO_LIMIT);
         assert_eq!(request["truncate"], false);
         assert_eq!(request["shift"], false);
     }
@@ -279,7 +340,7 @@ mod tests {
         preload_at(&url).unwrap();
         let preload = server.join().unwrap();
 
-        let (url, server) = fake_ollama(200, json!({ "message": { "content": "مرحبا" } }));
+        let (url, server) = fake_ollama(200, done("مرحبا"));
         translate_at(&url, TIMEOUT, "Hello", ENGLISH).unwrap();
         let translation = server.join().unwrap();
 
@@ -334,6 +395,50 @@ mod tests {
         let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
         let error = translate_at(&url, Duration::from_secs(1), "Hello", ENGLISH).unwrap_err();
         assert_eq!(error.to_string(), "Ollama did not answer within 1 seconds");
+    }
+
+    /// Sends `parts` as one streamed answer and asks for it.
+    fn streamed(parts: &[&str], keep_reading: impl Fn(&str) -> bool) -> Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/chat", listener.local_addr().unwrap());
+        let body = parts.join("\n");
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            read_request(&mut reader);
+            let length = body.len();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 X\r\nContent-Length: {length}\r\n\r\n{body}"
+            )
+            .unwrap();
+        });
+        let answer = ask(&url, TIMEOUT, json!({}), NO_LIMIT, keep_reading);
+        server.join().unwrap();
+        answer
+    }
+
+    const PARTS: [&str; 3] = [
+        r#"{"message":{"content":"one "}}"#,
+        r#"{"message":{"content":"two"}}"#,
+        r#"{"message":{"content":""},"done":true,"done_reason":"stop"}"#,
+    ];
+
+    #[test]
+    fn joins_the_pieces_of_an_answer() {
+        assert_eq!(streamed(&PARTS, |_| true).unwrap(), "one two");
+    }
+
+    #[test]
+    fn stops_reading_when_told_to() {
+        assert_eq!(streamed(&PARTS, |answer| answer.is_empty()).unwrap(), "one");
+    }
+
+    #[test]
+    fn half_an_answer_is_an_error() {
+        assert!(streamed(&PARTS[..2], |_| true).is_err());
+        let failed = [PARTS[0], r#"{"error":"out of memory"}"#];
+        let error = streamed(&failed, |_| true).unwrap_err().to_string();
+        assert!(error.contains("out of memory"), "{error}");
     }
 
     #[test]

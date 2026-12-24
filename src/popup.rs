@@ -26,15 +26,30 @@ const COPIED_SECONDS: f64 = 1.5;
 
 const TEXT_COLOR: Color32 = Color32::from_gray(30);
 const ERROR_COLOR: Color32 = Color32::from_rgb(185, 28, 28);
+const CHECKING_COLOR: Color32 = Color32::from_gray(115);
+const CORRECTED_COLOR: Color32 = Color32::from_rgb(21, 128, 61);
 
 /// The card with the translation. Dropping it also drops the receiver, so the result of a
-/// request that is still running is ignored.
+/// request that is still running is ignored. The work on a bubble also stops.
 pub struct Popup {
     updates: Receiver<Update>,
+    kind: Kind,
     state: State,
-    /// The text before translation, once OCR has finished.
+    /// The text before translation, once OCR has finished. A bubble has none, because the text
+    /// that the model reads is not exact.
     original: Option<String>,
     copied: Option<Copied>,
+    /// The thread of a bubble sees when this is gone.
+    _open: Arc<()>,
+}
+
+/// What a card translates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Text that OCR has read.
+    Text,
+    /// The image itself. The translation is then checked in the background.
+    Bubble,
 }
 
 /// The last press of a copy button.
@@ -47,6 +62,8 @@ struct Copied {
 enum Update {
     Original(String),
     Translation(String),
+    /// A better translation, or `None` to keep the one on the card.
+    Checked(Option<String>),
     Error(String),
 }
 
@@ -57,8 +74,17 @@ enum State {
         translation: String,
         /// Filled the first time the card is drawn.
         lines: Option<Vec<arabic::Line>>,
+        check: Check,
     },
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Check {
+    /// There is no check, or it changed nothing.
+    None,
+    Running,
+    Corrected,
 }
 
 impl Popup {
@@ -68,14 +94,7 @@ impl Popup {
         read_text: impl FnOnce() -> Result<String> + Send + 'static,
         translate: impl FnOnce(&str) -> Result<String> + Send + 'static,
     ) -> Self {
-        let (sender, updates) = mpsc::channel();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            // Sending fails when the card is gone. The result is not needed then.
-            let send = |update| {
-                let _ = sender.send(update);
-                ctx.request_repaint();
-            };
+        Self::spawn(ctx, Kind::Text, State::Reading, move |send, _| {
             let result = read_text().and_then(|text| {
                 if text.is_empty() {
                     return Ok(Update::Error("No text found".to_owned()));
@@ -84,13 +103,63 @@ impl Popup {
                 translate(&text).map(Update::Translation)
             });
             send(result.unwrap_or_else(|error| Update::Error(format!("{error:#}"))));
+        })
+    }
+
+    /// Runs `translate` and then `correct` in a background thread. `correct` receives the first
+    /// translation and returns a better one, if any. Both can ask whether the card still exists.
+    pub fn start_bubble(
+        ctx: &egui::Context,
+        translate: impl FnOnce(&dyn Fn() -> bool) -> Result<String> + Send + 'static,
+        correct: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
+    ) -> Self {
+        Self::spawn(ctx, Kind::Bubble, State::Translating, |send, is_open| {
+            let first = match translate(is_open) {
+                Ok(text) if text.is_empty() => {
+                    return send(Update::Error("No text found".to_owned()));
+                }
+                Ok(text) => text,
+                Err(error) => return send(Update::Error(format!("{error:#}"))),
+            };
+            send(Update::Translation(first.clone()));
+            // The first translation is still good when the check fails, so the card shows no
+            // error.
+            send(Update::Checked(correct(&first, is_open).unwrap_or(None)));
+        })
+    }
+
+    /// Runs `work` in a background thread. It gets a function that sends an update to the card,
+    /// and one that tells whether the card still exists.
+    fn spawn(
+        ctx: &egui::Context,
+        kind: Kind,
+        state: State,
+        work: impl FnOnce(&dyn Fn(Update), &dyn Fn() -> bool) + Send + 'static,
+    ) -> Self {
+        let (sender, updates) = mpsc::channel();
+        let ctx = ctx.clone();
+        let open = Arc::new(());
+        let card = Arc::downgrade(&open);
+        thread::spawn(move || {
+            // Sending fails when the card is gone. The result is not needed then.
+            let send = |update| {
+                let _ = sender.send(update);
+                ctx.request_repaint();
+            };
+            work(&send, &|| card.strong_count() > 0);
         });
         Self {
             updates,
-            state: State::Reading,
+            kind,
+            state,
             original: None,
             copied: None,
+            _open: open,
         }
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     #[cfg(test)]
@@ -119,7 +188,9 @@ impl Popup {
         let body = match &mut self.state {
             State::Reading => Body::Loading("Reading text…"),
             State::Translating => Body::Loading("Translating…"),
-            State::Done { translation, lines } => {
+            State::Done {
+                translation, lines, ..
+            } => {
                 is_new = lines.is_none();
                 Body::Arabic(
                     lines.get_or_insert_with(|| arabic::layout(&painter, translation, text_width)),
@@ -160,34 +231,67 @@ impl Popup {
                     self.state = State::Translating;
                 }
                 Ok(Update::Translation(translation)) => {
+                    let check = match self.kind {
+                        Kind::Text => Check::None,
+                        Kind::Bubble => Check::Running,
+                    };
                     self.state = State::Done {
                         translation,
                         lines: None,
+                        check,
                     };
                 }
+                Ok(Update::Checked(Some(translation))) => {
+                    self.state = State::Done {
+                        translation,
+                        lines: None,
+                        check: Check::Corrected,
+                    };
+                    // "Copied" was about the old text.
+                    self.copied = None;
+                }
+                Ok(Update::Checked(None)) => self.end_check(),
                 Ok(Update::Error(message)) => self.state = State::Failed(message),
                 Err(TryRecvError::Disconnected)
                     if matches!(self.state, State::Reading | State::Translating) =>
                 {
                     self.state = State::Failed("the translation stopped unexpectedly".to_owned());
                 }
-                Err(_) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.end_check();
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
             }
+        }
+    }
+
+    /// Removes "Checking…", if it is there.
+    fn end_check(&mut self) {
+        if let State::Done { check, .. } = &mut self.state
+            && *check == Check::Running
+        {
+            *check = Check::None;
         }
     }
 
     /// Returns whether Close was clicked.
     fn draw_buttons(&mut self, ui: &egui::Ui, inside: Rect, top: f32) -> bool {
         let now = ui.input(|input| input.time);
-        let translation = match &self.state {
-            State::Done { translation, .. } => Some(translation),
-            _ => None,
+        let (translation, check) = match &self.state {
+            State::Done {
+                translation, check, ..
+            } => (Some(translation), *check),
+            _ => (None, Check::None),
         };
         let mut left = inside.left();
         for (label, width, text) in [
             ("Copy translation", 124.0, translation),
             ("Copy original", 106.0, self.original.as_ref()),
         ] {
+            if label == "Copy original" && self.kind == Kind::Bubble {
+                continue;
+            }
             let rect = Rect::from_min_size(pos2(left, top), vec2(width, BUTTON_HEIGHT));
             left += width + BUTTON_GAP;
             let shown = match &self.copied {
@@ -212,6 +316,20 @@ impl Popup {
                 ui.ctx()
                     .request_repaint_after(Duration::from_secs_f64(COPIED_SECONDS));
             }
+        }
+        let note = match check {
+            Check::None => None,
+            Check::Running => Some(("Checking…", CHECKING_COLOR)),
+            Check::Corrected => Some(("Corrected", CORRECTED_COLOR)),
+        };
+        if let Some((text, color)) = note {
+            ui.painter().text(
+                pos2(left + 4.0, top + BUTTON_HEIGHT / 2.0),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(13.0),
+                color,
+            );
         }
         let close = Rect::from_min_max(
             pos2(inside.right() - 64.0, top),
@@ -418,12 +536,117 @@ mod tests {
         read_text: impl FnOnce() -> Result<String> + Send + 'static,
         translate: impl FnOnce(&str) -> Result<String> + Send + 'static,
     ) -> Popup {
-        let mut popup = Popup::start(&egui::Context::default(), read_text, translate);
-        while matches!(popup.state, State::Reading | State::Translating) {
+        wait(Popup::start(
+            &egui::Context::default(),
+            read_text,
+            translate,
+        ))
+    }
+
+    /// Waits until the thread of `popup` has nothing more to send.
+    fn wait(mut popup: Popup) -> Popup {
+        while matches!(
+            popup.state,
+            State::Reading
+                | State::Translating
+                | State::Done {
+                    check: Check::Running,
+                    ..
+                }
+        ) {
             thread::sleep(Duration::from_millis(1));
             popup.receive();
         }
         popup
+    }
+
+    /// The text on the card of a bubble once the check has ended, and the result of the check.
+    fn checked(
+        correct: impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
+    ) -> (String, Check) {
+        let ctx = egui::Context::default();
+        let popup = wait(Popup::start_bubble(&ctx, |_| Ok("first".into()), correct));
+        assert_eq!(popup.original, None);
+        match popup.state {
+            State::Done {
+                translation, check, ..
+            } => (translation, check),
+            _ => panic!("the first translation is gone"),
+        }
+    }
+
+    #[test]
+    fn better_translation_replaces_the_first() {
+        assert_eq!(
+            checked(|first, _| Ok(Some(format!("not {first}")))),
+            ("not first".to_owned(), Check::Corrected)
+        );
+    }
+
+    #[test]
+    fn first_translation_stays_when_the_check_changes_nothing() {
+        let unchanged = ("first".to_owned(), Check::None);
+        assert_eq!(checked(|_, _| Ok(None)), unchanged);
+        assert_eq!(checked(|_, _| anyhow::bail!("no Ollama")), unchanged);
+        assert_eq!(checked(|_, _| panic!("expected in this test")), unchanged);
+    }
+
+    #[test]
+    fn first_translation_shows_during_the_check() {
+        let (release, wait) = mpsc::channel::<()>();
+        let mut popup = Popup::start_bubble(
+            &egui::Context::default(),
+            |_| Ok("first".into()),
+            move |_, _| {
+                let _ = wait.recv();
+                Ok(None)
+            },
+        );
+        while matches!(popup.state, State::Translating) {
+            thread::sleep(Duration::from_millis(1));
+            popup.receive();
+        }
+        assert!(matches!(
+            &popup.state,
+            State::Done { translation, check: Check::Running, .. } if translation == "first"
+        ));
+        drop(release);
+    }
+
+    #[test]
+    fn closing_the_card_stops_the_check() {
+        let (sender, seen) = mpsc::channel();
+        let popup = Popup::start_bubble(
+            &egui::Context::default(),
+            |_| Ok("first".into()),
+            move |_, is_open| {
+                let _ = sender.send(is_open());
+                while is_open() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let _ = sender.send(is_open());
+                Ok(None)
+            },
+        );
+        let limit = Duration::from_secs(5);
+        assert!(seen.recv_timeout(limit).unwrap());
+        drop(popup);
+        assert!(!seen.recv_timeout(limit).unwrap());
+    }
+
+    #[test]
+    fn failed_bubble_is_an_error() {
+        let ctx = egui::Context::default();
+        let unused = |_: &str, _: &dyn Fn() -> bool| panic!("must not run");
+        assert!(
+            wait(Popup::start_bubble(
+                &ctx,
+                |_| anyhow::bail!("no Ollama"),
+                unused
+            ))
+            .has_failed()
+        );
+        assert!(wait(Popup::start_bubble(&ctx, |_| Ok(String::new()), unused)).has_failed());
     }
 
     #[test]

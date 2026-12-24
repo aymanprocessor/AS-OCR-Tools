@@ -7,6 +7,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Desktop tool: select an area of the screen, extract its text, translate it.
 First module of a larger "OCR Tools" set.
 
+### Main use
+
+English comics to Arabic.
+
+- Speech bubbles are usually ALL CAPS, short, and wrapped over several lines.
+- Natural dialogue in context matters more than speed.
+- Judge OCR and translation changes on real comic bubbles first.
+- What was tried, with results: [docs/comic-experiment.md](docs/comic-experiment.md).
+
 ## How to work with me
 
 I am an experienced full-stack developer who is new to Rust.
@@ -54,7 +63,10 @@ default folder under Program Files (each `--lang` needs its
 
 ```mermaid
 flowchart LR
-    A[Capture screen] --> B[Select area and crop] --> C[OCR] --> D[Translate] --> E[Show result]
+    A[Capture screen] --> B[Select area and crop]
+    B -->|Translate text, T| C[OCR] --> D[Translate] --> E[Show result]
+    B -->|Translate bubble, Enter| F[Translate the image] --> E
+    F --> G[Check in the background] -->|only if clearly better| E
 ```
 
 ## Architecture
@@ -72,7 +84,8 @@ src/
   popup.rs       the card with the translation, inside that window (milestone 5)
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
-  translate.rs   text -> translation (milestone 3)
+  translate.rs   text -> translation (milestone 3); also the one function that talks to Ollama
+  bubble.rs      image of one bubble -> translation, then the check
 ```
 
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
@@ -83,10 +96,11 @@ src/
   to the terminal that started it. PowerShell and cmd do not wait for it, so the prompt can come first.
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
-  `select` the OCR and translation functions as `Tasks`.
+  `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
 - `select` uses `popup`, and both use `arabic`. `popup` also uses `clipboard`.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
-  and its channel, so a late result is ignored. The old request still runs to its end in Ollama.
+  and its channel, so a late result is ignored. The work on a bubble also stops, and Ollama with it.
+  A text translation still runs to its end in Ollama.
 - Create a module file when its milestone starts, not before.
 - Add a trait only when a second implementation exists (another translator or OCR engine).
 - Move to a Cargo workspace with a shared `ocr-core` crate only when the second tool starts.
@@ -115,7 +129,20 @@ src/
   `truncate: false` and `shift: false`. They are missing from the `/api/chat` docs; tested on 0.21.2.
 - `preload()` loads the model when the window opens. It must send the same `num_ctx` as the
   translation, or Ollama loads the model twice.
+- The answer is streamed, because closing the connection is the only way to stop Ollama.
 - Short menu items can get the wrong meaning ("Charge history" became a shipping log).
+
+### Bubbles
+
+- `bubble::translate()` sends the image to `translategemma:4b`. `bubble::correct()` lets the model read
+  the text (English to English), translates that, translates both results back, and keeps the first
+  one unless the second is at least 0.10 closer (`MIN_GAIN`).
+- The check must never make the first translation disappear: if it fails, the card shows no error.
+- The text that the model reads is not exact, so the card has no "Copy original".
+- An answer stops at 300 tokens or when it repeats itself.
+- The same image can get another wording in another session, even at temperature 0. Compare counts
+  over many bubbles, not single results.
+- An area without text can get an invented description instead of "No text found".
 
 ## Arabic text in egui
 
