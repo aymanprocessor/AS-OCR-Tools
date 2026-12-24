@@ -4,9 +4,13 @@ use std::ptr;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Mesh, Painter,
-    Rect, Response, Rgba, Shadow, Shape, Stroke, StrokeKind, TextStyle, TextureId, Ui,
-    ViewportCommand, epaint::RectShape, pos2, style::WidgetVisuals, vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Id,
+    Mesh, Painter, Rect, Response, Rgba, Shadow, Shape, Stroke, StrokeKind, TextStyle, TextureId,
+    Ui, ViewportCommand,
+    epaint::{RectShape, text::VariationCoords},
+    pos2,
+    style::WidgetVisuals,
+    vec2,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -58,6 +62,8 @@ const CLOSE_PRESSED: Color32 = Color32::from_rgb(158, 36, 24);
 
 /// The "regular" Phosphor icons, <https://phosphoricons.com>, MIT license.
 const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
+/// Every weight of Inter in one file, <https://rsms.me/inter>, SIL Open Font License.
+const INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
 const ICON_FAMILY: &str = "icons";
 const BOLD_FAMILY: &str = "bold";
 
@@ -308,19 +314,30 @@ pub fn button(ui: &Ui, rect: Rect, response: &Response, kind: ButtonKind) -> Col
     }
 }
 
-/// The fonts of the interface come from Windows. Without them egui's own font is used.
+/// Except for Inter, the fonts of the interface come from Windows. Without them egui's own font is
+/// used.
 fn fonts(interface: InterfaceFont, arabic_font: Option<Vec<u8>>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let default = fonts.families[&FontFamily::Proportional].clone();
-    for (family, file) in [
-        (FontFamily::Proportional, interface.regular),
-        (FontFamily::Name(BOLD_FAMILY.into()), interface.bold),
+    let inter = |weight: f32| {
+        FontData::from_static(INTER).tweak(FontTweak {
+            coords: VariationCoords::new([(b"wght", weight)]),
+            ..FontTweak::default()
+        })
+    };
+    let load = |file| arabic::load_font(file).ok().map(FontData::from_owned);
+    let [regular, bold] = match interface.files {
+        Some(files) => files.map(load),
+        None => [400.0, 600.0].map(|weight| Some(inter(weight))),
+    };
+    for (family, name, font) in [
+        (FontFamily::Proportional, "regular", regular),
+        (FontFamily::Name(BOLD_FAMILY.into()), BOLD_FAMILY, bold),
     ] {
         let mut names = default.clone();
-        if let Ok(font) = arabic::load_font(file) {
-            let font = Arc::new(FontData::from_owned(font));
-            fonts.font_data.insert(file.to_owned(), font);
-            names.insert(0, file.to_owned());
+        if let Some(font) = font {
+            fonts.font_data.insert(name.to_owned(), Arc::new(font));
+            names.insert(0, name.to_owned());
         }
         fonts.families.insert(family, names);
     }

@@ -43,22 +43,25 @@ const FONTS: [Font; 14] = [
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterfaceFont {
     pub name: &'static str,
-    /// Names in the Windows fonts folder.
-    pub regular: &'static str,
-    pub bold: &'static str,
+    /// The regular and the bold file in the Windows fonts folder. `None` for Inter, which is part
+    /// of the program.
+    pub files: Option<[&'static str; 2]>,
 }
 
 const fn interface(name: &'static str, regular: &'static str, bold: &'static str) -> InterfaceFont {
     InterfaceFont {
         name,
-        regular,
-        bold,
+        files: Some([regular, bold]),
     }
 }
 
 /// The first one is the default.
-const INTERFACE_FONTS: [InterfaceFont; 7] = [
+const INTERFACE_FONTS: [InterfaceFont; 8] = [
     interface("Segoe UI", "segoeui.ttf", "seguisb.ttf"),
+    InterfaceFont {
+        name: "Inter",
+        files: None,
+    },
     interface("Calibri", "calibri.ttf", "calibrib.ttf"),
     interface("Tahoma", "tahoma.ttf", "tahomabd.ttf"),
     interface("Verdana", "verdana.ttf", "verdanab.ttf"),
@@ -211,8 +214,9 @@ pub fn installed_interface_fonts() -> Vec<InterfaceFont> {
     INTERFACE_FONTS
         .into_iter()
         .filter(|font| {
-            [font.regular, font.bold]
+            font.files
                 .into_iter()
+                .flatten()
                 .all(|file| arabic::font_path(file).is_ok_and(|path| path.exists()))
         })
         .collect()
@@ -246,7 +250,7 @@ mod tests {
             correct: false,
             language: "spa",
             accent: Color32::from_rgb(1, 2, 254),
-            interface_font: INTERFACE_FONTS[3],
+            interface_font: INTERFACE_FONTS[1],
             interface_size: INTERFACE_SIZES[3],
         };
         assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);

@@ -34,6 +34,8 @@ I am an experienced full-stack developer who is new to Rust.
 - `xcap` for screen capture (also encodes the PNG)
 - `eframe` (`glow` renderer) for windows
 - Phosphor icons (MIT), from the font in `assets/`
+- Inter (SIL Open Font License), also in `assets/`: a choice for the interface that Windows does not
+  have. One variable font file with every weight. It has no Arabic letters
 - `unicode-bidi` to order Arabic text, which egui cannot do
 - `arboard` for the clipboard, only through `clipboard::copy()`. Do not use egui's `copy_text()`:
   without its clipboard feature it silently copies nothing
