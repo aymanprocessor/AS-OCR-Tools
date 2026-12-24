@@ -19,8 +19,8 @@ pub const REPOSITORY: &str = "https://github.com/aymanprocessor/AS-OCR-Tools";
 /// GitHub sends this address to the file of the newest release.
 const LATEST: &str =
     "https://github.com/aymanprocessor/AS-OCR-Tools/releases/latest/download/latest.json";
-/// Belongs to the secret key that signs the releases. Without it no update is accepted.
-const PUBLIC_KEY: &str = "";
+/// Belongs to the secret key that signs the releases. Changing it cuts off installed programs.
+const PUBLIC_KEY: &str = "RWTd15rgEglHn0Bd9xQ5g5bokmvW0/5PPJLj6fwyVZvjOcDdV5cnfeHv";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -284,6 +284,11 @@ mod tests {
 
     fn latest(version: &str) -> String {
         json!({ "version": version, "url": "https://x/y.exe", "signature": "s" }).to_string()
+    }
+
+    #[test]
+    fn public_key_can_be_read() {
+        assert!(PublicKey::from_base64(PUBLIC_KEY).is_ok());
     }
 
     #[test]

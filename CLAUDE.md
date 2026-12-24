@@ -144,7 +144,8 @@ src/
 - There is no installer. Windows lets a running program be renamed, so the old file becomes
   `as-ocr-tools.old.exe` and the new one takes its place. The background process sees that its file
   has another time and starts again. It must first release the hotkey and the lock.
-- `PUBLIC_KEY` in `update.rs` is empty until the first release. Without it no update is accepted.
+- Never change `PUBLIC_KEY` in `update.rs`: installed programs accept only updates signed with its
+  secret key.
 - `--lang` wins over the source language in the settings.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
   and its channel, so a late result is ignored. The work on a bubble also stops, and Ollama with it.
@@ -224,6 +225,21 @@ Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
       Copy text, Save PNG and Cancel
 - [x] 5. Part A: the translation in a card on the selection, with copy buttons. Part B: background
       process with a global hotkey and a tray icon
+
+## Releases
+
+The repository is `aymanprocessor/AS-OCR-Tools`, and it is public.
+
+1. Change `version` in `Cargo.toml`, and write about it in `docs/RELEASE_NOTES.md`. Commit.
+2. Push the commit, and then the tag `v<version>`. Ask me before each push.
+3. `.github/workflows/release.yml` tests and builds. In a second job, `scripts/release.ps1` signs the
+   program and writes `latest.json`. Started by hand, the workflow only tests and builds.
+
+- The secret key is in the GitHub secret `UPDATE_KEY`, and I keep a copy. Never read it. If it is
+  lost, installed programs cannot be updated any more. It has no password, because `rsign` reads one
+  only from a keyboard.
+- `release.ps1` checks the signature with `PUBLIC_KEY`, so a wrong key stops the release.
+- The published program contains the Visual C++ runtime (`crt-static`). A local build does not.
 
 ## Code rules
 

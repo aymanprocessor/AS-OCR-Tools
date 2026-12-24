@@ -1,0 +1,36 @@
+# AS OCR Tools
+
+A Windows program that translates what is on your screen into Arabic. Made for English comics: press
+a shortcut, draw a box around a speech bubble, and read it in Arabic on top of the page.
+
+The text is translated on your computer and is not sent anywhere. The program only contacts GitHub,
+to look for a new version. You can turn that off in Settings.
+
+## Install
+
+1. Install [Ollama](https://ollama.com) and run `ollama pull translategemma:4b`.
+2. To copy or translate plain text, also install
+   [Tesseract](https://github.com/UB-Mannheim/tesseract/wiki). Bubbles do not need it.
+3. Download `as-ocr-tools.exe` from the
+   [newest release](https://github.com/aymanprocessor/AS-OCR-Tools/releases/latest) into a folder of
+   your own, and start it. An icon appears next to the clock.
+
+Windows may warn about an unknown publisher, because the program has no paid certificate. Compare its
+hash with `SHA256SUMS.txt` if you want to be sure.
+
+## Use
+
+| Key | Action |
+|---|---|
+| Ctrl+Alt+T | Select an area, from any program |
+| Enter | Translate the bubble |
+| T | Translate plain text |
+| Ctrl+C | Copy the text |
+| Ctrl+S | Save as PNG |
+| Esc | Cancel |
+
+Settings and Quit are in the menu of the icon. Only the primary monitor is captured.
+
+## Build
+
+`cargo build --release`, with the stable Rust toolchain.

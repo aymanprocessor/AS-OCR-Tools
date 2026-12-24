@@ -1,0 +1,13 @@
+# Release notes
+
+The workflow puts the part about a version on its release page.
+
+## 0.2.0
+
+The first public release.
+
+- Select a speech bubble on the screen and read it in Arabic. The translation runs on your computer.
+- A better translation can replace the first one a moment later.
+- Choose the shortcut, the colors, the fonts and the sizes in Settings.
+- Updates: the program tells you about a new version and installs it when you click
+  *Restart & update*.
