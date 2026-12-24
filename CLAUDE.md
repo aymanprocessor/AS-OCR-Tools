@@ -47,8 +47,9 @@ I am an experienced full-stack developer who is new to Rust.
 ## Commands
 
 ```
-cargo run                        # wait in the background: Ctrl+Alt+T selects an area, Quit is in the tray
+cargo run                        # wait in the background: Ctrl+Alt+T selects an area, Settings and Quit are in the tray
 cargo run -- --select            # select an area once, now
+cargo run -- --settings          # font and size of the translation
 cargo run -- path/to/image.png   # OCR and translate an image file, no window
 cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
 cargo test                       # all tests (tests/capture.rs needs a real screen)
@@ -82,6 +83,7 @@ src/
   background.rs  hotkey and tray icon; starts the selection as a new process (milestone 5)
   select.rs      window: image -> rectangle and action, chosen with the mouse (milestone 4)
   popup.rs       the card with the translation, inside that window (milestone 5)
+  settings.rs    font and size of the translation: the saved file and its window
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
   translate.rs   text -> translation (milestone 3); also the one function that talks to Ollama
@@ -97,7 +99,10 @@ src/
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
   `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
-- `select` uses `popup`, and both use `arabic`. `popup` also uses `clipboard`.
+- `select` uses `popup`, `settings` and `arabic`. `popup` uses `arabic` and `clipboard`.
+  `settings` uses `arabic`.
+- The settings are in `%LOCALAPPDATA%\OCR Translator\settings.json`. Each selection is a new process,
+  so it reads them again. A wrong or missing value becomes the default and is not an error.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
   and its channel, so a late result is ignored. The work on a bubble also stops, and Ollama with it.
   A text translation still runs to its end in Ollama.
@@ -157,8 +162,11 @@ Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
 
 `arabic.rs` does this:
 
-- It loads Segoe UI from the Windows fonts folder at runtime. Do not copy the font into the repo.
-  Without it only Translate fails, with an error in the card.
+- It loads the chosen font from the Windows fonts folder at runtime. Do not copy a font into the repo.
+  If it was removed, Segoe UI replaces it. Without that too, only Translate fails, with an error in
+  the card.
+- The list is `FONTS` in `settings.rs`. All were checked on screen. Look at a new one before adding
+  it: egui must connect its letters.
 - egui guesses the direction of each piece from its letters, so a right-to-left piece without Arabic
   letters, such as ") (", is reversed and mirrored first.
 

@@ -6,4 +6,5 @@ pub mod clipboard;
 pub mod ocr;
 pub mod popup;
 pub mod select;
+pub mod settings;
 pub mod translate;

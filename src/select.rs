@@ -10,6 +10,7 @@ use xcap::image::RgbaImage;
 
 use crate::arabic;
 use crate::popup::{Kind, Popup};
+use crate::settings::Settings;
 
 /// Shortest side of a selection, in image pixels.
 const MIN_SIDE: u32 = 10;
@@ -102,7 +103,11 @@ pub struct Tasks {
 /// select a rectangle on it, translate it there, or choose an action from a toolbar.
 ///
 /// Returns `None` when the user closes the window without an action.
-pub fn select_region(image: &RgbaImage, tasks: Tasks) -> Result<Option<(Action, Region)>> {
+pub fn select_region(
+    image: &RgbaImage,
+    tasks: Tasks,
+    settings: &Settings,
+) -> Result<Option<(Action, Region)>> {
     let options = eframe::NativeOptions {
         // Fullscreen uses the monitor that holds the window. The primary one starts at (0, 0).
         viewport: ViewportBuilder::default()
@@ -113,7 +118,7 @@ pub fn select_region(image: &RgbaImage, tasks: Tasks) -> Result<Option<(Action, 
         ..Default::default()
     };
     let mut outcome = None;
-    let arabic_font = arabic::load_font();
+    let arabic_font = settings.load_font();
     eframe::run_native(
         "Select an area",
         options,
@@ -133,6 +138,7 @@ pub fn select_region(image: &RgbaImage, tasks: Tasks) -> Result<Option<(Action, 
                 image,
                 tasks: Arc::new(tasks),
                 font_error,
+                text_size: settings.size,
                 texture: None,
                 region: None,
                 drag: None,
@@ -151,6 +157,8 @@ struct Selector<'a> {
     tasks: Arc<Tasks>,
     /// Why Arabic cannot be shown, if so.
     font_error: Option<String>,
+    /// The font size of the translation.
+    text_size: f32,
     /// Loaded in the first frame: before it, egui does not know the largest size that the GPU
     /// accepts and refuses images wider than 2048 pixels.
     texture: Option<TextureHandle>,
@@ -227,7 +235,7 @@ impl eframe::App for Selector<'_> {
         }
         if let Some(popup) = &mut self.popup {
             let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
-            let (card, close_clicked) = popup.show(ui, selection, toolbar, screen);
+            let (card, close_clicked) = popup.show(ui, self.text_size, selection, toolbar, screen);
             self.card = Some(card);
             if close_clicked {
                 close(&ctx);
@@ -419,14 +427,7 @@ fn fonts(arabic_font: Option<Vec<u8>>) -> FontDefinitions {
         vec![ICON_FAMILY.to_owned()],
     );
     if let Some(font) = arabic_font {
-        let name = arabic::FONT_FAMILY;
-        fonts
-            .font_data
-            .insert(name.to_owned(), Arc::new(FontData::from_owned(font)));
-        // The default fonts follow, for symbols that the Arabic font does not have.
-        let mut family = vec![name.to_owned()];
-        family.extend(fonts.families[&FontFamily::Proportional].clone());
-        fonts.families.insert(FontFamily::Name(name.into()), family);
+        arabic::add_font(&mut fonts, font);
     }
     fonts
 }
@@ -810,6 +811,7 @@ mod tests {
                 correct_bubble: Box::new(|_, _, _| Ok(None)),
             }),
             font_error: None,
+            text_size: 18.0,
             texture: None,
             region: Some(REGION),
             drag: None,

@@ -19,6 +19,8 @@ const MIN_HEIGHT: f32 = 160.0;
 /// Space between the card and the toolbar, the selection and the screen edge.
 const GAP: f32 = 8.0;
 const PADDING: f32 = 16.0;
+/// Height of the line with the spinner.
+const LOADING_HEIGHT: f32 = 28.0;
 const BUTTON_HEIGHT: f32 = 30.0;
 const BUTTON_GAP: f32 = 8.0;
 /// How long a copy button shows its result.
@@ -73,7 +75,7 @@ enum State {
     Done {
         translation: String,
         /// Filled the first time the card is drawn.
-        lines: Option<Vec<arabic::Line>>,
+        text: Option<arabic::Paragraph>,
         check: Check,
     },
     Failed(String),
@@ -172,10 +174,11 @@ impl Popup {
         matches!(self.state, State::Failed(_))
     }
 
-    /// Draws the card. Returns its place and whether Close was clicked.
+    /// Draws the card, with the translation in `text_size`. Returns its place and whether Close was clicked.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        text_size: f32,
         selection: Rect,
         toolbar: Rect,
         screen: Rect,
@@ -189,12 +192,12 @@ impl Popup {
             State::Reading => Body::Loading("Reading text…"),
             State::Translating => Body::Loading("Translating…"),
             State::Done {
-                translation, lines, ..
+                translation, text, ..
             } => {
-                is_new = lines.is_none();
-                Body::Arabic(
-                    lines.get_or_insert_with(|| arabic::layout(&painter, translation, text_width)),
-                )
+                is_new = text.is_none();
+                Body::Arabic(text.get_or_insert_with(|| {
+                    arabic::layout(&painter, translation, text_size, text_width)
+                }))
             }
             State::Failed(message) => Body::Error(painter.layout(
                 message.clone(),
@@ -237,14 +240,14 @@ impl Popup {
                     };
                     self.state = State::Done {
                         translation,
-                        lines: None,
+                        text: None,
                         check,
                     };
                 }
                 Ok(Update::Checked(Some(translation))) => {
                     self.state = State::Done {
                         translation,
-                        lines: None,
+                        text: None,
                         check: Check::Corrected,
                     };
                     // "Copied" was about the old text.
@@ -342,15 +345,15 @@ impl Popup {
 /// What the card shows above its buttons.
 enum Body<'a> {
     Loading(&'a str),
-    Arabic(&'a [arabic::Line]),
+    Arabic(&'a arabic::Paragraph),
     Error(Arc<Galley>),
 }
 
 impl Body<'_> {
     fn height(&self) -> f32 {
         match self {
-            Body::Loading(_) => arabic::LINE_HEIGHT,
-            Body::Arabic(lines) => lines.len() as f32 * arabic::LINE_HEIGHT,
+            Body::Loading(_) => LOADING_HEIGHT,
+            Body::Arabic(text) => text.height(),
             Body::Error(text) => text.rect.height(),
         }
     }
@@ -395,14 +398,8 @@ impl Body<'_> {
             Body::Error(text) => {
                 painter.galley(content.min, text.clone(), ERROR_COLOR);
             }
-            Body::Arabic(lines) => {
-                let visible = painter.clip_rect().y_range();
-                for (index, line) in lines.iter().enumerate() {
-                    let top = content.top() + index as f32 * arabic::LINE_HEIGHT;
-                    if top <= visible.max && top + arabic::LINE_HEIGHT >= visible.min {
-                        arabic::draw_line(painter, line, content.right(), top, TEXT_COLOR);
-                    }
-                }
+            Body::Arabic(text) => {
+                text.draw(painter, content.right_top(), TEXT_COLOR);
             }
         }
     }

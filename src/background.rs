@@ -31,27 +31,35 @@ const HOTKEY: Hotkey = Hotkey {
 
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray.png");
 
+/// The id of a menu item.
+const SETTINGS: &str = "settings";
+
 /// Waits for the hotkey and opens the selection, until the user quits from the tray icon.
 ///
-/// The selection runs in a new process, so a crash there does not stop the hotkey.
+/// The selection and the settings run in new processes, so a crash there does not stop the hotkey.
 pub fn run(lang: &str) -> Result<()> {
     let _lock = lock_single_instance()?;
     register_hotkey()?;
     let _tray = show_tray_icon()?;
 
     let mut selection: Option<Child> = None;
+    let mut settings: Option<Child> = None;
     while let Some(message) = next_message()? {
         if message.message == WM_HOTKEY && !is_running(&mut selection) {
-            selection = Some(open_selection(lang)?);
+            selection = Some(start(&["--select", "--lang", lang])?);
         }
         // SAFETY: `message` was filled by GetMessageW.
         unsafe {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        // Quit is the only item in the menu.
-        if MenuEvent::receiver().try_recv().is_ok() {
-            break;
+        if let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id != SETTINGS {
+                break; // Quit
+            }
+            if !is_running(&mut settings) {
+                settings = Some(start(&["--settings"])?);
+            }
         }
     }
     Ok(())
@@ -102,7 +110,10 @@ fn register_hotkey() -> Result<()> {
 fn show_tray_icon() -> Result<TrayIcon> {
     let image = image::load_from_memory(TRAY_ICON)?.into_rgba8();
     let (width, height) = image.dimensions();
-    let menu = Menu::with_items(&[&MenuItem::new("Quit", true, None)])?;
+    let menu = Menu::with_items(&[
+        &MenuItem::with_id(SETTINGS, "Settings…", true, None),
+        &MenuItem::new("Quit", true, None),
+    ])?;
     TrayIconBuilder::new()
         .with_icon(Icon::from_rgba(image.into_raw(), width, height)?)
         .with_tooltip(format!("OCR Translator ({})", HOTKEY.name))
@@ -122,16 +133,17 @@ fn next_message() -> Result<Option<MSG>> {
     }
 }
 
-fn is_running(selection: &mut Option<Child>) -> bool {
-    selection
+fn is_running(process: &mut Option<Child>) -> bool {
+    process
         .as_mut()
         .is_some_and(|process| matches!(process.try_wait(), Ok(None)))
 }
 
-fn open_selection(lang: &str) -> Result<Child> {
+/// Starts this program again, with `arguments`.
+fn start(arguments: &[&str]) -> Result<Child> {
     let program = std::env::current_exe().context("could not find the path of this program")?;
     Command::new(program)
-        .args(["--select", "--lang", lang])
+        .args(arguments)
         .spawn()
-        .context("could not open the selection")
+        .with_context(|| format!("could not start the program with {}", arguments[0]))
 }

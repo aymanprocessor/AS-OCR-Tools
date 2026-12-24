@@ -1,52 +1,91 @@
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use eframe::egui::{Color32, FontFamily, FontId, Painter, pos2};
+use eframe::egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, pos2};
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
-/// The name under which the font from `load_font()` must be registered in egui.
-pub const FONT_FAMILY: &str = "arabic";
-pub const LINE_HEIGHT: f32 = 28.0;
-const FONT_SIZE: f32 = 18.0;
+const FONT_FAMILY: &str = "arabic";
+/// The usual height of a line, for a font size of 1.
+const LINE_SPACING: f32 = 1.55;
 
 /// One line on screen: its pieces from left to right.
-pub type Line = Vec<String>;
+type Line = Vec<String>;
 
-/// Reads Segoe UI, which covers both Arabic and Latin, from the Windows fonts folder.
-pub fn load_font() -> Result<Vec<u8>> {
-    let windows = std::env::var_os("WINDIR").context("WINDIR is not set")?;
-    let path = PathBuf::from(windows).join(r"Fonts\segoeui.ttf");
+/// Reads a font from the Windows fonts folder.
+pub fn load_font(file: &str) -> Result<Vec<u8>> {
+    let path = font_path(file)?;
     std::fs::read(&path).with_context(|| {
         format!(
-            "could not read the Segoe UI font, needed to show Arabic, from {}",
+            "could not read a font, needed to show Arabic, from {}",
             path.display()
         )
     })
 }
 
-/// Splits `text` into lines that fit in `width` when drawn with `draw_line()`.
-pub fn layout(painter: &Painter, text: &str, width: f32) -> Vec<Line> {
-    lines(text, width, |piece| {
-        painter
-            .layout_no_wrap(piece.to_owned(), font(), Color32::BLACK)
-            .rect
-            .width()
-    })
+pub fn font_path(file: &str) -> Result<PathBuf> {
+    let windows = std::env::var_os("WINDIR").context("WINDIR is not set")?;
+    Ok(PathBuf::from(windows).join("Fonts").join(file))
 }
 
-/// Draws one line that ends at `right`.
-pub fn draw_line(painter: &Painter, line: &Line, right: f32, top: f32, color: Color32) {
-    let mut x = right;
-    for piece in line.iter().rev() {
-        let galley = painter.layout_no_wrap(piece.clone(), font(), color);
-        x -= galley.rect.width();
-        painter.galley(pos2(x, top), galley, color);
+/// Registers the font from `load_font()`, which `layout()` needs.
+pub fn add_font(fonts: &mut FontDefinitions, font: Vec<u8>) {
+    let name = FONT_FAMILY;
+    fonts
+        .font_data
+        .insert(name.to_owned(), Arc::new(FontData::from_owned(font)));
+    // The default fonts follow, for symbols that the Arabic font does not have.
+    let mut family = vec![name.to_owned()];
+    family.extend(fonts.families[&FontFamily::Proportional].clone());
+    fonts.families.insert(FontFamily::Name(name.into()), family);
+}
+
+/// Text that is ready to be drawn.
+pub struct Paragraph {
+    lines: Vec<Line>,
+    font: FontId,
+    line_height: f32,
+}
+
+/// Splits `text` into lines that fit in `width`.
+pub fn layout(painter: &Painter, text: &str, size: f32, width: f32) -> Paragraph {
+    let font = FontId::new(size, FontFamily::Name(FONT_FAMILY.into()));
+    let measure = |piece: &str| {
+        painter
+            .layout_no_wrap(piece.to_owned(), font.clone(), Color32::BLACK)
+            .rect
+            .size()
+    };
+    Paragraph {
+        lines: lines(text, width, |piece| measure(piece).x),
+        // Some fonts, such as Traditional Arabic, need more than the usual space.
+        line_height: measure("ا").y.max(size * LINE_SPACING).round(),
+        font,
     }
 }
 
-fn font() -> FontId {
-    FontId::new(FONT_SIZE, FontFamily::Name(FONT_FAMILY.into()))
+impl Paragraph {
+    pub fn height(&self) -> f32 {
+        self.lines.len() as f32 * self.line_height
+    }
+
+    /// Draws the lines that are visible, aligned to the right.
+    pub fn draw(&self, painter: &Painter, right_top: Pos2, color: Color32) {
+        let visible = painter.clip_rect().y_range();
+        for (index, line) in self.lines.iter().enumerate() {
+            let top = right_top.y + index as f32 * self.line_height;
+            if top > visible.max || top + self.line_height < visible.min {
+                continue;
+            }
+            let mut x = right_top.x;
+            for piece in line.iter().rev() {
+                let galley = painter.layout_no_wrap(piece.clone(), self.font.clone(), color);
+                x -= galley.rect.width();
+                painter.galley(pos2(x, top), galley, color);
+            }
+        }
+    }
 }
 
 /// egui draws each piece correctly but cannot order the pieces of a right-to-left line, so this

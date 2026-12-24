@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use ocr_translator::{
     background, bubble, capture, clipboard, ocr,
     select::{self, Action, Region, Tasks},
+    settings::{self, Settings},
     translate::{self, Language},
 };
 use rfd::MessageLevel;
@@ -23,13 +24,18 @@ enum Mode {
     Background,
     /// Opens the selection once.
     Select,
+    /// Changes the font of the translation.
+    Settings,
     Image(PathBuf),
 }
 
 fn main() -> ExitCode {
     let arguments = parse_arguments(std::env::args_os().skip(1));
     // The other modes have no use for a terminal, and would stop when it closes.
-    let uses_terminal = !matches!(arguments, Ok((Mode::Background | Mode::Select, _)));
+    let uses_terminal = !matches!(
+        arguments,
+        Ok((Mode::Background | Mode::Select | Mode::Settings, _))
+    );
     if uses_terminal {
         attach_to_terminal();
     }
@@ -54,10 +60,14 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, St
                 .next()
                 .context("--lang needs a language code, such as eng")?;
             lang = value.to_string_lossy().into_owned();
-        } else if mode != Mode::Background || (arg != "--select" && is_option(&arg)) {
-            bail!("usage: ocr-translator [--lang <code>] [--select | <image>]");
+        } else if mode != Mode::Background
+            || (is_option(&arg) && arg != "--select" && arg != "--settings")
+        {
+            bail!("usage: ocr-translator [--lang <code>] [--select | --settings | <image>]");
         } else if arg == "--select" {
             mode = Mode::Select;
+        } else if arg == "--settings" {
+            mode = Mode::Settings;
         } else {
             mode = Mode::Image(PathBuf::from(arg));
         }
@@ -75,6 +85,7 @@ fn run(mode: Mode, lang: String) -> Result<()> {
     match mode {
         Mode::Background => background::run(&lang),
         Mode::Select => select_on_screen(lang, source),
+        Mode::Settings => settings::show_window(),
         Mode::Image(path) => translate_file(path, &lang, source),
     }
 }
@@ -132,7 +143,7 @@ fn select_on_screen(lang: String, source: Language) -> Result<()> {
             }
         }),
     };
-    let Some((action, region)) = select::select_region(&screen, tasks)? else {
+    let Some((action, region)) = select::select_region(&screen, tasks, &Settings::load())? else {
         return Ok(());
     };
 
@@ -186,6 +197,7 @@ mod tests {
         let eng = || "eng".to_string();
         assert_eq!(parse(&[]).unwrap(), (Mode::Background, eng()));
         assert_eq!(parse(&["--select"]).unwrap(), (Mode::Select, eng()));
+        assert_eq!(parse(&["--settings"]).unwrap(), (Mode::Settings, eng()));
         assert_eq!(
             parse(&["a.png"]).unwrap(),
             (Mode::Image("a.png".into()), eng())
@@ -204,6 +216,7 @@ mod tests {
             &["a.png", "b.png"],
             &["--select", "a.png"],
             &["a.png", "--select"],
+            &["--select", "--settings"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
