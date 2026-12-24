@@ -34,3 +34,8 @@ Settings and Quit are in the menu of the icon. Only the primary monitor is captu
 ## Build
 
 `cargo build --release`, with the stable Rust toolchain.
+
+## License
+
+[MIT](LICENSE). The Inter font is under the [SIL Open Font License](assets/Inter-LICENSE.txt), and the
+Phosphor icons are under the [MIT License](assets/Phosphor-LICENSE.txt).

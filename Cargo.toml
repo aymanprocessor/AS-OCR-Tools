@@ -2,6 +2,7 @@
 name = "as-ocr-tools"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
