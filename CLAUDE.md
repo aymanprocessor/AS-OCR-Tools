@@ -43,7 +43,8 @@ I am an experienced full-stack developer who is new to Rust.
 - `windows-sys` for the global hotkey, for starting with Windows and for printing from the release build
 - `tray-icon` for the tray icon
 - Ollama on localhost with `translategemma:4b`, for offline translation
-- `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
+- `ureq` (blocking) and `serde_json` to talk to Ollama, and to GitHub with the TLS of Windows
+- `minisign-verify` to check the signature of an update
 - `anyhow` for errors
 
 ## Commands
@@ -51,7 +52,7 @@ I am an experienced full-stack developer who is new to Rust.
 ```
 cargo run                        # wait in the background: Ctrl+Alt+T selects an area, Settings and Quit are in the tray
 cargo run -- --select            # select an area once, now
-cargo run -- --settings          # open the settings window
+cargo run -- --settings          # open the settings window (--about: at its About page)
 cargo run -- path/to/image.png   # OCR and translate an image file, no window
 cargo run -- --lang fra image.png  # source language: eng, fra, deu or spa, instead of the one in the settings
 cargo test                       # all tests (tests/capture.rs needs a real screen)
@@ -89,6 +90,8 @@ src/
   popup.rs       the card with the translation, inside that window (milestone 5)
   settings.rs    what the user can change, and the file that keeps it
   settings_window.rs  the window that changes the settings
+  about.rs       the About page and the banner of a new version, inside that window
+  update.rs      GitHub release -> new program file
   theme.rs       colors, fonts, glass and animation of every window
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
@@ -132,6 +135,16 @@ src/
 - "Launch at startup" is only in the registry (`HKCU\...\Run`), not in that file. It holds the path of
   the program, so it must be turned on again after the program moves. Task Manager can block it
   without the settings window knowing.
+- Updates work like in Prism (FortoGraphy/prism-download-manager). `update.rs` reads `latest.json` of
+  the newest GitHub release: `version`, `url` and `signature`. The background process asks 5 seconds
+  after its start and then every hour, and the settings window asks when it opens. Errors show only
+  when the user pressed the button. Nothing is downloaded before that either.
+- The signature covers the program and, as its trusted comment, `OCR Translator <version>`, so an old
+  release cannot be offered as a new one. Nothing unchecked is written to the disk.
+- There is no installer. Windows lets a running program be renamed, so the old file becomes
+  `ocr-translator.old.exe` and the new one takes its place. The background process sees that its file
+  has another time and starts again. It must first release the hotkey and the lock.
+- `PUBLIC_KEY` in `update.rs` is empty until the first release. Without it no update is accepted.
 - `--lang` wins over the source language in the settings.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
   and its channel, so a late result is ignored. The work on a bubble also stops, and Ollama with it.

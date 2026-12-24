@@ -108,6 +108,8 @@ pub struct Settings {
     pub accent: Color32,
     pub interface_font: InterfaceFont,
     pub interface_size: InterfaceSize,
+    /// Whether the program looks for a new version by itself.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -121,6 +123,7 @@ impl Default for Settings {
             accent: theme::ACCENTS[0].1,
             interface_font: INTERFACE_FONTS[0],
             interface_size: DEFAULT_INTERFACE_SIZE,
+            check_updates: true,
         }
     }
 }
@@ -162,6 +165,9 @@ impl Settings {
                 .as_str()
                 .and_then(|text| Color32::from_hex(text).ok())
                 .map_or(default.accent, |color| color.to_opaque()),
+            check_updates: saved["check_updates"]
+                .as_bool()
+                .unwrap_or(default.check_updates),
             interface_font: INTERFACE_FONTS
                 .into_iter()
                 .find(|font| saved["interface_font"] == font.name)
@@ -183,6 +189,7 @@ impl Settings {
             "accent": self.accent.to_hex(),
             "interface_font": self.interface_font.name,
             "interface_size": self.interface_size.name,
+            "check_updates": self.check_updates,
         })
     }
 
@@ -252,6 +259,7 @@ mod tests {
             accent: Color32::from_rgb(1, 2, 254),
             interface_font: INTERFACE_FONTS[1],
             interface_size: INTERFACE_SIZES[3],
+            check_updates: false,
         };
         assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);
     }
@@ -276,7 +284,7 @@ mod tests {
             "{}",
             r#"{"font":"Comic Sans","size":"big"}"#,
             r#"{"hotkey":"T","correct":"no","language":"ara"}"#,
-            r##"{"accent":"#12","interface_font":"Comic Sans","interface_size":2}"##,
+            r##"{"accent":"#12","interface_font":"Comic Sans","interface_size":2,"check_updates":1}"##,
         ] {
             assert_eq!(Settings::parse(text), Settings::default(), "{text}");
         }

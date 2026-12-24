@@ -1,3 +1,4 @@
+pub mod about;
 pub mod arabic;
 pub mod background;
 pub mod bubble;
@@ -12,3 +13,4 @@ pub mod settings_window;
 pub mod startup;
 pub mod theme;
 pub mod translate;
+pub mod update;

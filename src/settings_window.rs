@@ -13,6 +13,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 
+use crate::about::About;
 use crate::hotkey::Hotkey;
 use crate::settings::{
     self, Font, INTERFACE_SIZES, InterfaceFont, InterfaceSize, MAX_SIZE, MIN_SIZE, Settings,
@@ -48,8 +49,8 @@ const SELECTION_KEYS: [(&str, &str); 5] = [
 /// Mixes Arabic, a number and a name, like a real bubble.
 const PREVIEW: &str = "أسرع! بقيت 5 دقائق فقط... هل أنت مستعد؟";
 
-/// Shows the settings until the user closes the window.
-pub fn show() -> Result<()> {
+/// Shows the settings, first at `page`, until the user closes the window.
+pub fn show(page: Page) -> Result<()> {
     let settings = Settings::load();
     let scale = settings.interface_size.scale;
     let mut viewport = ViewportBuilder::default()
@@ -72,7 +73,7 @@ pub fn show() -> Result<()> {
     eframe::run_native(
         "OCR Translator settings",
         options,
-        Box::new(|creation| {
+        Box::new(move |creation| {
             theme::apply(&creation.egui_ctx, &settings, Some(font));
             let languages = Arc::new(OnceLock::new());
             // In a thread, because Tesseract takes a moment to start.
@@ -83,9 +84,14 @@ pub fn show() -> Result<()> {
                     ctx.request_repaint();
                 }
             });
+            let mut about = About::default();
+            if settings.check_updates {
+                about.check(&creation.egui_ctx, false);
+            }
             Ok(Box::new(Window {
                 settings,
-                page: Page::General,
+                about,
+                page,
                 page_since: 0.0,
                 is_glass: theme::use_glass_windows(),
                 starts_with_windows: startup::is_enabled(),
@@ -101,25 +107,28 @@ pub fn show() -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Page {
+pub enum Page {
     General,
     Appearance,
     Text,
     Translation,
     Shortcuts,
+    About,
 }
 
 /// The pages in the sidebar: icon and name.
-const PAGES: [(Page, &str, &str); 5] = [
+const PAGES: [(Page, &str, &str); 6] = [
     (Page::General, "\u{e434}", "General"),
     (Page::Appearance, "\u{e6c8}", "Appearance"),
     (Page::Text, "\u{e6ee}", "Translation text"),
     (Page::Translation, "\u{e4a2}", "Translation"),
     (Page::Shortcuts, "\u{e2d8}", "Shortcuts"),
+    (Page::About, "\u{e2ce}", "About"),
 ];
 
 struct Window {
     settings: Settings,
+    about: About,
     page: Page,
     /// When the page was opened.
     page_since: f64,
@@ -175,7 +184,10 @@ impl eframe::App for Window {
             ..Margin::ZERO
         };
         let frame = Frame::new().inner_margin(title);
+        self.about.update(ui.ctx());
         CentralPanel::default().frame(frame).show(ui, |ui| {
+            // The page has the same buttons.
+            self.about.draw_banner(ui, self.page != Page::About);
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 Frame::new()
                     .inner_margin(Margin {
@@ -393,27 +405,37 @@ impl Window {
     fn draw_page(&mut self, ui: &mut Ui) {
         let mut chosen = self.settings;
         match self.page {
-            Page::General => self.draw_general(ui),
+            Page::General => self.draw_general(ui, &mut chosen),
             Page::Appearance => self.draw_appearance(ui, &mut chosen),
             Page::Text => self.draw_text_page(ui, &mut chosen),
             Page::Translation => self.draw_translation(ui, &mut chosen),
             Page::Shortcuts => self.draw_shortcuts(ui, &mut chosen),
+            Page::About => self.about.draw_page(ui),
         }
         if chosen != self.settings {
             self.change(ui.ctx(), chosen);
         }
     }
 
-    fn draw_general(&mut self, ui: &mut Ui) {
+    fn draw_general(&mut self, ui: &mut Ui, chosen: &mut Settings) {
         let mut starts = self.starts_with_windows;
-        if draw_header(ui, "General", "How the program runs.", starts) {
+        let default = Settings::default().check_updates;
+        let is_changed = starts || chosen.check_updates != default;
+        if draw_header(ui, "General", "How the program runs.", is_changed) {
             starts = false;
+            chosen.check_updates = default;
         }
         self.draw_error(ui);
         draw_group(ui, "Startup", |ui| {
             let description = "Wait for the shortcut as soon as you sign in";
             draw_row(ui, "Launch at startup", description, |ui| {
                 draw_toggle(ui, &mut starts, "Launch at startup");
+            });
+        });
+        draw_group(ui, "Updates", |ui| {
+            let description = "Ask GitHub every hour. Nothing is installed by itself";
+            draw_row(ui, "Check for updates", description, |ui| {
+                draw_toggle(ui, &mut chosen.check_updates, "Check for updates");
             });
         });
         if starts != self.starts_with_windows {

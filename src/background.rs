@@ -1,6 +1,8 @@
 use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 use std::{io, ptr, thread};
 
 use anyhow::{Context, Result, bail};
@@ -13,14 +15,20 @@ use xcap::image;
 
 use crate::hotkey::{self, Hotkey};
 use crate::settings::Settings;
+use crate::update::{self, Update};
 
 const TRAY_ICON: &[u8] = include_bytes!("../assets/tray.png");
 
-/// The id of a menu item.
+/// The ids of menu items.
 const SETTINGS: &str = "settings";
+const UPDATE: &str = "update";
 
 /// How often the settings are read again, in milliseconds.
 const SETTINGS_INTERVAL: u32 = 1000;
+
+/// When the program looks for a new version: soon after the start, and then again and again.
+const FIRST_CHECK: Duration = Duration::from_secs(5);
+const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Waits for the hotkey and opens the selection, until the user quits from the tray icon.
 ///
@@ -28,7 +36,8 @@ const SETTINGS_INTERVAL: u32 = 1000;
 /// `show_error` tells the user that the hotkey does not work. The program then goes on, because
 /// another one can be chosen in the settings.
 pub fn run(lang: Option<&str>, show_error: fn(&str)) -> Result<()> {
-    let _lock = lock_single_instance()?;
+    let lock = lock_single_instance()?;
+    let written_at = update::written_at();
     let mut hotkey = Settings::load().hotkey;
     let tray = show_tray_icon()?;
     use_hotkey(hotkey, &tray, show_error)?;
@@ -37,12 +46,14 @@ pub fn run(lang: Option<&str>, show_error: fn(&str)) -> Result<()> {
         return Err(io::Error::last_os_error()).context("could not start a timer");
     }
 
+    let updates = look_for_updates();
     let mut selection: Option<Child> = None;
     let mut settings: Option<Child> = None;
+    let lang_arguments = || lang.into_iter().flat_map(|lang| ["--lang", lang]);
     while let Some(message) = next_message()? {
         if message.message == WM_HOTKEY && !is_running(&mut selection) {
             let mut arguments = vec!["--select"];
-            arguments.extend(lang.into_iter().flat_map(|lang| ["--lang", lang]));
+            arguments.extend(lang_arguments());
             selection = Some(start(&arguments)?);
         }
         // When the file cannot be read, the old hotkey stays.
@@ -53,21 +64,58 @@ pub fn run(lang: Option<&str>, show_error: fn(&str)) -> Result<()> {
             hotkey = settings.hotkey;
             use_hotkey(hotkey, &tray, show_error)?;
         }
+        if message.message == WM_TIMER {
+            if let Ok(update) = updates.try_recv() {
+                tray.set_menu(Some(Box::new(menu(Some(&update))?)));
+            }
+            // The settings window installed an update. While the file is replaced it has no time.
+            let now = update::written_at();
+            if now.is_some() && now != written_at && !is_running(&mut selection) {
+                // The new process needs both.
+                hotkey::unregister();
+                drop(lock);
+                start(&lang_arguments().collect::<Vec<_>>())?;
+                return Ok(());
+            }
+        }
         // SAFETY: `message` was filled by GetMessageW.
         unsafe {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
         if let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id != SETTINGS {
-                break; // Quit
-            }
+            let argument = match event.id.as_ref() {
+                SETTINGS => "--settings",
+                UPDATE => "--about",
+                _ => break, // Quit
+            };
             if !is_running(&mut settings) {
-                settings = Some(start(&["--settings"])?);
+                settings = Some(start(&[argument])?);
             }
         }
     }
     Ok(())
+}
+
+/// Looks for a new version in a thread, as long as the settings allow it. An error is not shown,
+/// because the user did not ask for this.
+fn look_for_updates() -> Receiver<Update> {
+    let (sender, updates) = mpsc::channel();
+    thread::spawn(move || {
+        thread::sleep(FIRST_CHECK);
+        // Not at once, because the old program may still be closing after an update.
+        update::remove_old();
+        loop {
+            if Settings::load().check_updates
+                && let Ok(Some(update)) = update::check()
+                && sender.send(update).is_err()
+            {
+                return;
+            }
+            thread::sleep(CHECK_INTERVAL);
+        }
+    });
+    updates
 }
 
 /// Replaces the registered hotkey, and shows the new one on the tray icon.
@@ -112,15 +160,23 @@ fn lock_single_instance() -> Result<File> {
 fn show_tray_icon() -> Result<TrayIcon> {
     let image = image::load_from_memory(TRAY_ICON)?.into_rgba8();
     let (width, height) = image.dimensions();
+    TrayIconBuilder::new()
+        .with_icon(Icon::from_rgba(image.into_raw(), width, height)?)
+        .with_menu(Box::new(menu(None)?))
+        .build()
+        .context("could not show the tray icon")
+}
+
+fn menu(update: Option<&Update>) -> Result<Menu> {
     let menu = Menu::with_items(&[
         &MenuItem::with_id(SETTINGS, "Settings…", true, None),
         &MenuItem::new("Quit", true, None),
     ])?;
-    TrayIconBuilder::new()
-        .with_icon(Icon::from_rgba(image.into_raw(), width, height)?)
-        .with_menu(Box::new(menu))
-        .build()
-        .context("could not show the tray icon")
+    if let Some(update) = update {
+        let text = format!("Update to {}…", update.version);
+        menu.prepend(&MenuItem::with_id(UPDATE, text, true, None))?;
+    }
+    Ok(menu)
 }
 
 /// Waits for the next message of this thread. `None` means that Windows asks it to stop.
@@ -141,10 +197,10 @@ fn is_running(process: &mut Option<Child>) -> bool {
 }
 
 /// Starts this program again, with `arguments`.
-fn start(arguments: &[&str]) -> Result<Child> {
+pub fn start(arguments: &[&str]) -> Result<Child> {
     let program = std::env::current_exe().context("could not find the path of this program")?;
     Command::new(program)
         .args(arguments)
         .spawn()
-        .with_context(|| format!("could not start the program with {}", arguments[0]))
+        .with_context(|| format!("could not start the program again {arguments:?}"))
 }

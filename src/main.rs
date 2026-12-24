@@ -11,7 +11,7 @@ use ocr_translator::{
     background, bubble, capture, clipboard, ocr,
     select::{self, Action, CorrectBubble, Region, Tasks},
     settings::Settings,
-    settings_window,
+    settings_window::{self, Page},
     translate::{self, Language},
 };
 use rfd::MessageLevel;
@@ -25,8 +25,8 @@ enum Mode {
     Background,
     /// Opens the selection once.
     Select,
-    /// Changes the settings.
-    Settings,
+    /// Changes the settings, in a window that opens at this page.
+    Settings(Page),
     Image(PathBuf),
 }
 
@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     // The other modes have no use for a terminal, and would stop when it closes.
     let uses_terminal = !matches!(
         arguments,
-        Ok((Mode::Background | Mode::Select | Mode::Settings, _))
+        Ok((Mode::Background | Mode::Select | Mode::Settings(_), _))
     );
     if uses_terminal {
         attach_to_terminal();
@@ -63,13 +63,20 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, Op
                 .context("--lang needs a language code, such as eng")?;
             lang = Some(value.to_string_lossy().into_owned());
         } else if mode != Mode::Background
-            || (is_option(&arg) && arg != "--select" && arg != "--settings")
+            || (is_option(&arg)
+                && !["--select", "--settings", "--about"]
+                    .iter()
+                    .any(|name| arg == *name))
         {
-            bail!("usage: ocr-translator [--lang <code>] [--select | --settings | <image>]");
+            bail!(
+                "usage: ocr-translator [--lang <code>] [--select | --settings | --about | <image>]"
+            );
         } else if arg == "--select" {
             mode = Mode::Select;
         } else if arg == "--settings" {
-            mode = Mode::Settings;
+            mode = Mode::Settings(Page::General);
+        } else if arg == "--about" {
+            mode = Mode::Settings(Page::About);
         } else {
             mode = Mode::Image(PathBuf::from(arg));
         }
@@ -93,7 +100,7 @@ fn run(mode: Mode, chosen_lang: Option<String>) -> Result<()> {
             show_message(MessageLevel::Error, error);
         }),
         Mode::Select => select_on_screen(lang, source, &settings),
-        Mode::Settings => settings_window::show(),
+        Mode::Settings(page) => settings_window::show(page),
         Mode::Image(path) => translate_file(path, &lang, source),
     }
 }
@@ -205,7 +212,9 @@ mod tests {
     fn arguments_choose_the_mode() {
         assert_eq!(parse(&[]).unwrap(), (Mode::Background, None));
         assert_eq!(parse(&["--select"]).unwrap(), (Mode::Select, None));
-        assert_eq!(parse(&["--settings"]).unwrap(), (Mode::Settings, None));
+        for (arg, page) in [("--settings", Page::General), ("--about", Page::About)] {
+            assert_eq!(parse(&[arg]).unwrap(), (Mode::Settings(page), None));
+        }
         assert_eq!(
             parse(&["a.png"]).unwrap(),
             (Mode::Image("a.png".into()), None)
