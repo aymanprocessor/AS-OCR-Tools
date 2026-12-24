@@ -22,13 +22,15 @@ I am an experienced full-stack developer who is new to Rust.
 
 - Rust, stable toolchain
 - Tesseract, called as a command-line program through `std::process::Command`
+- `xcap` for screen capture (also saves the PNG)
 - `anyhow` for errors
 
 ## Commands
 
 ```
-cargo run -- path/to/image.png   # milestone 1: OCR an image file
-cargo test                       # all tests
+cargo run                        # OCR a fixed rectangle of the primary monitor
+cargo run -- path/to/image.png   # OCR an image file
+cargo test                       # all tests (the capture tests need a real screen)
 cargo test <name>                # tests whose name contains <name>
 ```
 
@@ -74,7 +76,7 @@ src/
 ## Milestones
 
 - [x] 1. OCR an image file passed as an argument (`extract_text()` in `ocr.rs`)
-- [ ] 2. Capture the screen and crop a fixed rectangle, then OCR it
+- [x] 2. Capture the screen and crop a fixed rectangle, then OCR it
 - [ ] 3. Translate the extracted text
 - [ ] 4. Select the area with the mouse on a transparent overlay
 - [ ] 5. Global hotkey, copy to clipboard, result popup
