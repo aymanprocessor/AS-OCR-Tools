@@ -3,14 +3,14 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CursorIcon, Event, Id, Key, Painter, Pos2, Rect, Sense,
-    Shape, Stroke, TextureHandle, TextureId, TextureOptions, Vec2, ViewportBuilder,
+    Shape, Stroke, TextureHandle, TextureId, TextureOptions, UiBuilder, Vec2, ViewportBuilder,
     ViewportCommand, pos2, vec2,
 };
-use xcap::image::RgbaImage;
+use xcap::image::{RgbaImage, imageops};
 
 use crate::popup::{Kind, Popup};
 use crate::settings::Settings;
-use crate::theme;
+use crate::theme::{self, ButtonKind};
 
 /// Shortest side of a selection, in image pixels.
 const MIN_SIDE: u32 = 10;
@@ -121,20 +121,20 @@ pub fn select_region(
         options,
         Box::new(|creation| {
             let ctx = &creation.egui_ctx;
-            // Ctrl+plus would enlarge the image, so it would no longer match the screen.
-            ctx.options_mut(|options| options.zoom_with_keyboard = false);
             // Without the font only Translate fails.
             let (font, font_error) = match arabic_font {
                 Ok(font) => (Some(font), None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
-            theme::apply(ctx, font);
+            theme::apply(ctx, settings, font);
             Ok(Box::new(Selector {
                 image,
                 tasks: Arc::new(tasks),
                 font_error,
-                text_size: settings.size,
+                text_size: settings.text_size(),
                 texture: None,
+                blurred: None,
+                toolbar_since: None,
                 region: None,
                 drag: None,
                 popup: None,
@@ -157,6 +157,10 @@ struct Selector<'a> {
     /// Loaded in the first frame: before it, egui does not know the largest size that the GPU
     /// accepts and refuses images wider than 2048 pixels.
     texture: Option<TextureHandle>,
+    /// The same image, small and blurred, for the glass.
+    blurred: Option<TextureHandle>,
+    /// When the toolbar appeared, while there is one.
+    toolbar_since: Option<f64>,
     region: Option<Region>,
     drag: Option<Drag>,
     popup: Option<Popup>,
@@ -217,9 +221,19 @@ impl eframe::App for Selector<'_> {
             return;
         }
         let (Some(region), Some(toolbar)) = (self.region, self.toolbar(screen)) else {
+            self.toolbar_since = None;
             return;
         };
-        match draw_toolbar(ui, toolbar).or_else(|| shortcut(&ctx)) {
+        let blurred = self
+            .blurred
+            .get_or_insert_with(|| load_blurred(&ctx, self.image));
+        let glass = Some(theme::Glass {
+            texture: blurred.id(),
+            screen,
+        });
+        let now = ctx.input(|input| input.time);
+        let appeared = theme::progress(&ctx, *self.toolbar_since.get_or_insert(now));
+        match draw_toolbar(ui, toolbar, glass, appeared).or_else(|| shortcut(&ctx)) {
             Some(Command::Translate(kind)) => self.translate(&ctx, region, kind),
             Some(Command::Finish(action)) => {
                 *self.outcome = Some((action, region));
@@ -230,7 +244,8 @@ impl eframe::App for Selector<'_> {
         }
         if let Some(popup) = &mut self.popup {
             let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
-            let (card, close_clicked) = popup.show(ui, self.text_size, selection, toolbar, screen);
+            let (card, close_clicked) =
+                popup.show(ui, self.text_size, selection, toolbar, screen, glass);
             self.card = Some(card);
             if close_clicked {
                 close(&ctx);
@@ -435,9 +450,18 @@ fn shortcut(ctx: &egui::Context) -> Option<Command> {
 }
 
 /// Draws the toolbar and returns the command of the clicked button, if any.
-fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
+/// `appeared` goes from 0 to 1 while the toolbar appears.
+fn draw_toolbar(
+    ui: &mut egui::Ui,
+    toolbar: Rect,
+    glass: Option<theme::Glass>,
+    appeared: f32,
+) -> Option<Command> {
+    let toolbar = toolbar.translate(vec2(0.0, (1.0 - appeared) * 6.0));
+    let ui = &mut ui.new_child(UiBuilder::new());
+    ui.multiply_opacity(appeared);
     let painter = ui.painter();
-    theme::floating_surface(painter, toolbar);
+    theme::floating_surface(painter, toolbar, glass, theme::accent(ui));
 
     let mut clicked = None;
     let mut left = toolbar.left() + TOOLBAR_PADDING;
@@ -445,7 +469,7 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
         if command == Command::Cancel {
             let x = left + (SEPARATOR_WIDTH - BUTTON_GAP) / 2.0;
             let y = toolbar.shrink(TOOLBAR_PADDING + 6.0).y_range();
-            painter.vline(x, y, Stroke::new(1.0, theme::BORDER));
+            painter.vline(x, y, Stroke::new(1.0, theme::PANEL_BORDER));
             left += SEPARATOR_WIDTH;
         }
         let top = toolbar.top() + TOOLBAR_PADDING;
@@ -456,17 +480,18 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
         let button = ui
             .interact(rect, Id::unique(tooltip), Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
-        let main = command == Command::Translate(Kind::Bubble);
-        let (hovered, pressed) = (button.hovered(), button.is_pointer_button_down_on());
-        if main || hovered {
-            painter.rect_filled(rect, 8, theme::button_color(main, hovered, pressed));
-        }
+        let kind = if command == Command::Translate(Kind::Bubble) {
+            ButtonKind::Main
+        } else {
+            ButtonKind::Flat
+        };
+        let foreground = theme::button(ui, rect, &button, kind);
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             icon,
             theme::icon(ICON_SIZE),
-            theme::TEXT,
+            foreground,
         );
         if button.on_hover_text(tooltip).clicked() {
             clicked = Some(command);
@@ -500,6 +525,16 @@ fn toolbar_rect(selection: Rect, screen: Rect) -> Rect {
         .min(screen.right() - TOOLBAR_GAP - size.x)
         .max(screen.left() + TOOLBAR_GAP);
     Rect::from_min_size(pos2(left, top), size)
+}
+
+fn load_blurred(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
+    // Small, so that the blur is fast. The graphics card enlarges it smoothly.
+    let (width, height) = image.dimensions();
+    let small = imageops::thumbnail(image, (width / 16).max(1), (height / 16).max(1));
+    let small = imageops::blur(&small, 1.5);
+    let size = [small.width() as usize, small.height() as usize];
+    let image = ColorImage::from_rgba_unmultiplied(size, small.as_raw());
+    ctx.load_texture("blurred", image, TextureOptions::LINEAR)
 }
 
 fn load_texture(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
@@ -770,6 +805,8 @@ mod tests {
             font_error: None,
             text_size: 18.0,
             texture: None,
+            blurred: None,
+            toolbar_since: None,
             region: Some(REGION),
             drag: None,
             popup: None,

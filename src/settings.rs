@@ -3,10 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use eframe::egui::Color32;
 use serde_json::{Value, json};
 
 use crate::hotkey::Hotkey;
-use crate::{arabic, translate};
+use crate::{arabic, theme, translate};
 
 /// A font that comes with Windows or Office and has Arabic letters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,12 +39,60 @@ const FONTS: [Font; 14] = [
     font("Traditional Arabic", "trado.ttf"),
 ];
 
+/// A font of the interface: menus, buttons and settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterfaceFont {
+    pub name: &'static str,
+    /// Names in the Windows fonts folder.
+    pub regular: &'static str,
+    pub bold: &'static str,
+}
+
+const fn interface(name: &'static str, regular: &'static str, bold: &'static str) -> InterfaceFont {
+    InterfaceFont {
+        name,
+        regular,
+        bold,
+    }
+}
+
+/// The first one is the default.
+const INTERFACE_FONTS: [InterfaceFont; 7] = [
+    interface("Segoe UI", "segoeui.ttf", "seguisb.ttf"),
+    interface("Calibri", "calibri.ttf", "calibrib.ttf"),
+    interface("Tahoma", "tahoma.ttf", "tahomabd.ttf"),
+    interface("Verdana", "verdana.ttf", "verdanab.ttf"),
+    interface("Trebuchet MS", "trebuc.ttf", "trebucbd.ttf"),
+    interface("Arial", "arial.ttf", "arialbd.ttf"),
+    interface("Consolas", "consola.ttf", "consolab.ttf"),
+];
+
+/// The size of everything in the interface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterfaceSize {
+    pub name: &'static str,
+    pub scale: f32,
+}
+
+const fn interface_size(name: &'static str, scale: f32) -> InterfaceSize {
+    InterfaceSize { name, scale }
+}
+
+pub const INTERFACE_SIZES: [InterfaceSize; 4] = [
+    interface_size("Small", 0.9),
+    DEFAULT_INTERFACE_SIZE,
+    interface_size("Large", 1.15),
+    interface_size("Larger", 1.3),
+];
+const DEFAULT_INTERFACE_SIZE: InterfaceSize = interface_size("Default", 1.0);
+
 const DEFAULT_SIZE: f32 = 18.0;
 pub const MIN_SIZE: f32 = 12.0;
 pub const MAX_SIZE: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
+    /// The font of the translation.
     pub font: Font,
     /// In points.
     pub size: f32,
@@ -53,6 +102,9 @@ pub struct Settings {
     pub correct: bool,
     /// The Tesseract code of the language to translate from.
     pub language: &'static str,
+    pub accent: Color32,
+    pub interface_font: InterfaceFont,
+    pub interface_size: InterfaceSize,
 }
 
 impl Default for Settings {
@@ -63,6 +115,9 @@ impl Default for Settings {
             hotkey: Hotkey::default(),
             correct: true,
             language: translate::SOURCES[0].0,
+            accent: theme::ACCENTS[0].1,
+            interface_font: INTERFACE_FONTS[0],
+            interface_size: DEFAULT_INTERFACE_SIZE,
         }
     }
 }
@@ -100,6 +155,18 @@ impl Settings {
                 .map(|(code, _)| code)
                 .find(|code| saved["language"] == *code)
                 .unwrap_or(default.language),
+            accent: saved["accent"]
+                .as_str()
+                .and_then(|text| Color32::from_hex(text).ok())
+                .map_or(default.accent, |color| color.to_opaque()),
+            interface_font: INTERFACE_FONTS
+                .into_iter()
+                .find(|font| saved["interface_font"] == font.name)
+                .unwrap_or(default.interface_font),
+            interface_size: INTERFACE_SIZES
+                .into_iter()
+                .find(|size| saved["interface_size"] == size.name)
+                .unwrap_or(default.interface_size),
         }
     }
 
@@ -110,11 +177,19 @@ impl Settings {
             "hotkey": self.hotkey.to_string(),
             "correct": self.correct,
             "language": self.language,
+            "accent": self.accent.to_hex(),
+            "interface_font": self.interface_font.name,
+            "interface_size": self.interface_size.name,
         })
     }
 
     pub fn save(self) -> Result<()> {
         write(&path()?, &self.to_json().to_string())
+    }
+
+    /// The size of the translation for egui, which enlarges it together with the interface.
+    pub fn text_size(&self) -> f32 {
+        self.size / self.interface_size.scale
     }
 
     /// Reads the chosen font, or the default one if it is no longer installed.
@@ -123,11 +198,23 @@ impl Settings {
     }
 }
 
-/// The fonts that this computer has.
+/// The fonts for the translation that this computer has.
 pub fn installed_fonts() -> Vec<Font> {
     FONTS
         .into_iter()
         .filter(|font| arabic::font_path(font.file).is_ok_and(|path| path.exists()))
+        .collect()
+}
+
+/// The fonts for the interface that this computer has.
+pub fn installed_interface_fonts() -> Vec<InterfaceFont> {
+    INTERFACE_FONTS
+        .into_iter()
+        .filter(|font| {
+            [font.regular, font.bold]
+                .into_iter()
+                .all(|file| arabic::font_path(file).is_ok_and(|path| path.exists()))
+        })
         .collect()
 }
 
@@ -158,6 +245,9 @@ mod tests {
             hotkey: Hotkey::parse("Alt+Shift+F2").unwrap(),
             correct: false,
             language: "spa",
+            accent: Color32::from_rgb(1, 2, 254),
+            interface_font: INTERFACE_FONTS[3],
+            interface_size: INTERFACE_SIZES[3],
         };
         assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);
     }
@@ -182,6 +272,7 @@ mod tests {
             "{}",
             r#"{"font":"Comic Sans","size":"big"}"#,
             r#"{"hotkey":"T","correct":"no","language":"ara"}"#,
+            r##"{"accent":"#12","interface_font":"Comic Sans","interface_size":2}"##,
         ] {
             assert_eq!(Settings::parse(text), Settings::default(), "{text}");
         }

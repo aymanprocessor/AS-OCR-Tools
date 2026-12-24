@@ -87,7 +87,7 @@ src/
   popup.rs       the card with the translation, inside that window (milestone 5)
   settings.rs    what the user can change, and the file that keeps it
   settings_window.rs  the window that changes the settings
-  theme.rs       colors, fonts and widget style of every window
+  theme.rs       colors, fonts, glass and animation of every window
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
   translate.rs   text -> translation (milestone 3); also the one function that talks to Ollama
@@ -111,6 +111,16 @@ src/
   `popup`, for the size of the preview. All windows use `theme`, and Arabic text goes through `arabic`.
 - Every color is in `theme.rs`. Do not write a color in another module, except the white and black of
   the selection on the captured screen.
+- The accent color is a setting. In egui it is `visuals.selection.bg_fill`; read it with
+  `theme::accent(ui)`. Text on it takes `theme::on_accent(ui)`, because some accents are light.
+- The size of the interface is the zoom of egui. `Settings::text_size()` takes it out again, so the
+  translation keeps its own size.
+- Glass: the settings window is transparent and Windows 11 blurs the desktop behind it (without that,
+  the window is opaque). `PrintWindow` does not capture it. The toolbar and the card use a small
+  blurred copy of the captured screen (5 ms for 2560x1440).
+- Animate only through `theme::progress()`, `theme::glide()` and egui's `animate_bool()`. All of them
+  stop when "Animation effects" is off in Windows.
+- egui's color picker has a copy button that does nothing here, so `settings_window.rs` draws its own.
 - The settings window saves each change at once, so it has no Save button.
 - The settings are in `%LOCALAPPDATA%\OCR Translator\settings.json`. Each selection is a new process,
   so it reads them again. A wrong or missing value becomes the default and is not an error.
@@ -181,7 +191,7 @@ Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
 - It loads the chosen font from the Windows fonts folder at runtime. Do not copy a font into the repo.
   If it was removed, Segoe UI replaces it. Without that too, only Translate fails, with an error in
   the card.
-- The list is `FONTS` in `settings.rs`. All were checked on screen. Look at a new one before adding
+- The list is `FONTS` in `settings.rs`. `INTERFACE_FONTS` is only for the interface. All were checked on screen. Look at a new one before adding
   it: egui must connect its letters.
 - egui guesses the direction of each piece from its letters, so a right-to-left piece without Arabic
   letters, such as ") (", is reversed and mirrored first.

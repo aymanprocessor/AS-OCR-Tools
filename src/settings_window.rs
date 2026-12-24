@@ -1,20 +1,27 @@
 //! The window that changes the settings. Every change is saved at once.
 
+use std::f32::consts::TAU;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use eframe::egui::{
-    self, Align, Align2, Button, CentralPanel, ComboBox, CursorIcon, Event, FontId, Frame, Key,
-    Label, Layout, Margin, Panel, Rect, RichText, Role, ScrollArea, Sense, Slider, Stroke,
-    StrokeKind, Ui, UiBuilder, ViewportBuilder, ViewportCommand, WidgetInfo, pos2, vec2,
+    self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CursorIcon, Event, FontId, Frame,
+    Id, Key, Label, Layout, Margin, Mesh, Panel, PopupCloseBehavior, Pos2, Rect, Response,
+    RichText, Role, ScrollArea, Sense, Shape, Slider, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    ViewportBuilder, ViewportCommand, WidgetInfo, epaint::Hsva, pos2, vec2,
 };
 
 use crate::hotkey::Hotkey;
-use crate::settings::{self, Font, MAX_SIZE, MIN_SIZE, Settings};
+use crate::settings::{
+    self, Font, INTERFACE_SIZES, InterfaceFont, InterfaceSize, MAX_SIZE, MIN_SIZE, Settings,
+};
 use crate::{arabic, ocr, popup, startup, theme, translate};
 
+const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 440.0];
 const SIDEBAR_WIDTH: f32 = 210.0;
+const PAGE_BUTTON_HEIGHT: f32 = 38.0;
 const ROW_HEIGHT: f32 = 68.0;
 const ROW_PADDING: f32 = 18.0;
 /// Height of a row without a description.
@@ -37,9 +44,12 @@ const PREVIEW: &str = "أسرع! بقيت 5 دقائق فقط... هل أنت م�
 
 /// Shows the settings until the user closes the window.
 pub fn show() -> Result<()> {
+    let settings = Settings::load();
+    let scale = settings.interface_size.scale;
     let mut viewport = ViewportBuilder::default()
-        .with_inner_size([860.0, 600.0])
-        .with_min_inner_size([700.0, 420.0]);
+        .with_inner_size(WINDOW_SIZE.map(|side| side * scale))
+        .with_min_inner_size(MIN_WINDOW_SIZE.map(|side| side * scale))
+        .with_transparent(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/tray.png")) {
         viewport = viewport.with_icon(icon);
     }
@@ -49,14 +59,13 @@ pub fn show() -> Result<()> {
         centered: true,
         ..Default::default()
     };
-    let settings = Settings::load();
     // Without any font there is nothing to choose or to preview.
     let font = settings.load_font()?;
     eframe::run_native(
         "OCR Translator settings",
         options,
         Box::new(|creation| {
-            theme::apply(&creation.egui_ctx, Some(font));
+            theme::apply(&creation.egui_ctx, &settings, Some(font));
             let languages = Arc::new(OnceLock::new());
             // In a thread, because Tesseract takes a moment to start.
             thread::spawn({
@@ -69,9 +78,12 @@ pub fn show() -> Result<()> {
             Ok(Box::new(Window {
                 settings,
                 page: Page::General,
+                page_since: 0.0,
+                is_glass: theme::use_glass_windows(),
                 starts_with_windows: startup::is_enabled(),
                 is_recording: false,
                 fonts: settings::installed_fonts(),
+                interface_fonts: settings::installed_interface_fonts(),
                 languages,
                 error: None,
             }))
@@ -84,14 +96,16 @@ pub fn show() -> Result<()> {
 enum Page {
     General,
     Appearance,
+    Text,
     Translation,
     Shortcuts,
 }
 
 /// The pages in the sidebar: icon and name.
-const PAGES: [(Page, &str, &str); 4] = [
+const PAGES: [(Page, &str, &str); 5] = [
     (Page::General, "\u{e434}", "General"),
     (Page::Appearance, "\u{e6c8}", "Appearance"),
+    (Page::Text, "\u{e6ee}", "Translation text"),
     (Page::Translation, "\u{e4a2}", "Translation"),
     (Page::Shortcuts, "\u{e2d8}", "Shortcuts"),
 ];
@@ -99,10 +113,15 @@ const PAGES: [(Page, &str, &str); 4] = [
 struct Window {
     settings: Settings,
     page: Page,
+    /// When the page was opened.
+    page_since: f64,
+    /// Whether Windows draws the blurred desktop behind the window.
+    is_glass: bool,
     starts_with_windows: bool,
     /// Whether the next keys become the new hotkey.
     is_recording: bool,
     fonts: Vec<Font>,
+    interface_fonts: Vec<InterfaceFont>,
     /// The languages of Tesseract, once it has answered.
     languages: Arc<OnceLock<Vec<String>>>,
     /// Why the last change did not work, if so.
@@ -110,6 +129,11 @@ struct Window {
 }
 
 impl eframe::App for Window {
+    /// Nothing, so that the glass shows.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         // In an open list, Esc closes only the list.
         let is_list_open = egui::Popup::is_any_open(ui.ctx());
@@ -119,46 +143,60 @@ impl eframe::App for Window {
             ui.send_viewport_cmd(ViewportCommand::Close);
         }
 
+        // The sidebar is the clearest glass. The page is darker, because it has more text.
+        let (window, accent) = (ui.max_rect(), theme::accent(ui));
+        let sidebar = window.with_max_x(window.left() + SIDEBAR_WIDTH);
+        let page = window.with_min_x(sidebar.right());
+        for (part, opacity) in [(sidebar, 0.45), (page, 0.78)] {
+            let opacity = if self.is_glass { opacity } else { 1.0 };
+            let color = theme::BACKGROUND.gamma_multiply(opacity);
+            ui.painter().rect_filled(part, 0, color);
+        }
+        theme::ambient_light(ui.painter(), window, accent);
+
         Panel::left("pages")
             .exact_size(SIDEBAR_WIDTH)
             .resizable(false)
-            .frame(Frame::new().fill(theme::SIDEBAR).inner_margin(12))
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(12))
             .show(ui, |ui| self.draw_sidebar(ui));
-        CentralPanel::default()
-            .frame(Frame::new().fill(theme::BACKGROUND))
-            .show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(32, 26))
-                        .show(ui, |ui| self.draw_page(ui));
-                });
+        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(32, 26))
+                    .show(ui, |ui| {
+                        let appeared = theme::progress(ui.ctx(), self.page_since);
+                        ui.multiply_opacity(appeared);
+                        ui.add_space((1.0 - appeared) * 14.0);
+                        self.draw_page(ui);
+                    });
             });
+        });
     }
 }
 
 /// Draws one line of the sidebar and returns whether it was clicked.
 fn draw_page_button(ui: &mut Ui, icon: &str, name: &str, chosen: bool) -> bool {
-    let size = vec2(ui.available_width(), 38.0);
+    let size = vec2(ui.available_width(), PAGE_BUTTON_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let painter = ui.painter();
-    if chosen {
-        painter.rect_filled(rect, 8, theme::ACCENT_DIM);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 8, theme::SURFACE);
-    }
+    let hover = response.hovered() && !chosen;
+    let hover = ui.ctx().animate_bool(response.id.with("hover"), hover);
+    painter.rect_filled(rect, 9, theme::PANEL.gamma_multiply(hover));
     if response.has_focus() {
-        let ring = Stroke::new(1.0, theme::ACCENT);
-        painter.rect_stroke(rect, 8, ring, StrokeKind::Inside);
+        let ring = Stroke::new(1.5, theme::accent(ui));
+        painter.rect_stroke(rect, 9, ring, StrokeKind::Inside);
     }
-    let color = if chosen { theme::TEXT } else { theme::MUTED };
+    let color = theme::MUTED.lerp_to_gamma(theme::TEXT, if chosen { 1.0 } else { hover });
+    let icon_color = if chosen { theme::TEXT } else { color };
     let middle = rect.left_center();
     painter.text(
         middle + vec2(12.0, 0.0),
         Align2::LEFT_CENTER,
         icon,
         theme::icon(19.0),
-        color,
+        icon_color,
     );
     painter.text(
         middle + vec2(44.0, 0.0),
@@ -176,7 +214,7 @@ impl Window {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let icon = RichText::new("\u{e270}").font(theme::icon(22.0));
-            ui.label(icon.color(theme::ACCENT));
+            ui.label(icon.color(theme::accent(ui)));
             ui.label(
                 RichText::new("Settings")
                     .font(theme::bold(18.0))
@@ -184,9 +222,21 @@ impl Window {
             );
         });
         ui.add_space(14.0);
+        // The mark of the open page slides from one page to the next.
+        let index = PAGES.iter().position(|(page, ..)| *page == self.page);
+        let index = theme::glide(
+            ui.ctx(),
+            ui.scope_id().with("mark"),
+            index.unwrap_or(0) as f32,
+        );
+        let step = PAGE_BUTTON_HEIGHT + ui.spacing().item_spacing.y;
+        let top = ui.cursor().min + vec2(0.0, index * step);
+        let mark = Rect::from_min_size(top, vec2(ui.available_width(), PAGE_BUTTON_HEIGHT));
+        draw_mark(ui, mark);
         for (page, icon, name) in PAGES {
             if draw_page_button(ui, icon, name, page == self.page) {
                 self.page = page;
+                self.page_since = ui.input(|input| input.time);
                 self.is_recording = false;
                 self.error = None;
             }
@@ -198,6 +248,7 @@ impl Window {
         match self.page {
             Page::General => self.draw_general(ui),
             Page::Appearance => self.draw_appearance(ui, &mut chosen),
+            Page::Text => self.draw_text_page(ui, &mut chosen),
             Page::Translation => self.draw_translation(ui, &mut chosen),
             Page::Shortcuts => self.draw_shortcuts(ui, &mut chosen),
         }
@@ -226,13 +277,54 @@ impl Window {
 
     fn draw_appearance(&self, ui: &mut Ui, chosen: &mut Settings) {
         let default = Settings::default();
+        let look = |settings: &Settings| {
+            (
+                settings.accent,
+                settings.interface_font,
+                settings.interface_size,
+            )
+        };
+        let description = "The colors and the size of the program.";
+        if draw_header(
+            ui,
+            "Appearance",
+            description,
+            look(chosen) != look(&default),
+        ) {
+            (chosen.accent, chosen.interface_font, chosen.interface_size) = look(&default);
+        }
+        self.draw_error(ui);
+        draw_group(ui, "Accent color", |ui| {
+            draw_accents(ui, &mut chosen.accent)
+        });
+        draw_group(ui, "Interface", |ui| {
+            draw_row(ui, "Font", "Buttons, menus and settings", |ui| {
+                ComboBox::from_id_salt("interface font")
+                    .width(190.0)
+                    .height(420.0)
+                    .selected_text(chosen.interface_font.name)
+                    .show_ui(ui, |ui| {
+                        for &font in &self.interface_fonts {
+                            ui.selectable_value(&mut chosen.interface_font, font, font.name);
+                        }
+                    });
+            });
+            draw_separator(ui);
+            draw_row(ui, "Size", "Text, buttons and icons", |ui| {
+                draw_sizes(ui, &mut chosen.interface_size);
+            });
+        });
+    }
+
+    fn draw_text_page(&self, ui: &mut Ui, chosen: &mut Settings) {
+        let default = Settings::default();
         let is_changed = (chosen.font, chosen.size) != (default.font, default.size);
-        let description = "How the translation looks on the screen.";
-        if draw_header(ui, "Appearance", description, is_changed) {
+        let description = "How the translation looks on the card.";
+        if draw_header(ui, "Translation text", description, is_changed) {
             (chosen.font, chosen.size) = (default.font, default.size);
         }
         self.draw_error(ui);
-        draw_group(ui, "Translation text", |ui| {
+        draw_group(ui, "Text", |ui| {
             draw_row(ui, "Font", "The fonts on this computer with Arabic", |ui| {
                 ComboBox::from_id_salt("font")
                     .width(220.0)
@@ -257,7 +349,9 @@ impl Window {
                 );
             });
         });
-        draw_group(ui, "Preview", |ui| draw_preview(ui, self.settings.size));
+        draw_group(ui, "Preview", |ui| {
+            draw_preview(ui, self.settings.text_size())
+        });
     }
 
     fn draw_translation(&self, ui: &mut Ui, chosen: &mut Settings) {
@@ -380,11 +474,32 @@ impl Window {
 
     /// Saves and shows the new settings. A new font shows from the next frame.
     fn change(&mut self, ctx: &egui::Context, chosen: Settings) {
-        let font = if chosen.font == self.settings.font {
+        let old = self.settings;
+        let fonts = (chosen.font, chosen.interface_font);
+        let font = if fonts == (old.font, old.interface_font) {
+            theme::set_look(ctx, &chosen);
             Ok(())
         } else {
-            chosen.load_font().map(|font| theme::apply(ctx, Some(font)))
+            chosen
+                .load_font()
+                .map(|font| theme::apply(ctx, &chosen, Some(font)))
         };
+        if chosen.interface_size != old.interface_size {
+            // These commands still use the old scale. The new one starts in the next frame.
+            let change = chosen.interface_size.scale / old.interface_size.scale;
+            let size = MIN_WINDOW_SIZE.map(|side| side * change).into();
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
+            // The window grows with its content, but not past the screen.
+            let (is_maximized, monitor) = ctx.input(|input| {
+                let window = input.viewport();
+                (window.maximized == Some(true), window.monitor_size)
+            });
+            if !is_maximized {
+                let size = ctx.viewport_rect().size() * change;
+                let size = monitor.map_or(size, |monitor| size.min(monitor * 0.9));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+            }
+        }
         self.settings = chosen;
         self.error = font
             .and_then(|()| chosen.save().context("the change was not saved"))
@@ -457,10 +572,11 @@ fn draw_group(ui: &mut Ui, title: &str, add_rows: impl FnOnce(&mut Ui)) {
     ui.label(title.color(theme::MUTED));
     ui.add_space(4.0);
     Frame::new()
-        .fill(theme::SURFACE)
-        .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(12)
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::PANEL_BORDER))
+        .corner_radius(14)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             add_rows(ui);
         });
@@ -487,6 +603,215 @@ fn draw_row(ui: &mut Ui, title: &str, description: &str, add_control: impl FnOnc
     });
 }
 
+/// Marks what is chosen in a list, with the accent color.
+fn draw_mark(ui: &Ui, rect: Rect) {
+    let accent = theme::accent(ui);
+    let border = Stroke::new(1.0, accent.gamma_multiply(0.55));
+    let fill = accent.gamma_multiply(0.26);
+    ui.painter().rect(rect, 9, fill, border, StrokeKind::Inside);
+}
+
+/// Draws a circle for each accent color, and one that opens a color picker.
+fn draw_accents(ui: &mut Ui, accent: &mut Color32) {
+    let is_custom = theme::ACCENTS.iter().all(|(_, color)| color != accent);
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.add_space(ROW_PADDING - 8.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (name, color) in theme::ACCENTS {
+            if draw_swatch(ui, name, Some(color), *accent == color).clicked() {
+                *accent = color;
+            }
+        }
+        let custom = draw_swatch(ui, "Custom", None, is_custom);
+        egui::Popup::from_toggle_button_response(&custom)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| draw_picker(ui, accent));
+    });
+    ui.add_space(10.0);
+}
+
+/// Draws a square of colors, and the hues below it. egui has a picker too, but its copy button
+/// does nothing here.
+fn draw_picker(ui: &mut Ui, color: &mut Color32) {
+    let id = Id::unique("picker");
+    // Kept, because black and gray have no hue of their own.
+    let last: Option<Hsva> = ui.data(|data| data.get_temp(id));
+    let shown = last
+        .filter(|last| Color32::from(*last) == *color)
+        .unwrap_or_else(|| Hsva::from(*color));
+    let mut hsva = shown;
+
+    ui.spacing_mut().item_spacing.y = 10.0;
+    let hue = hsva.h;
+    let shade = |x: f32, y: f32| Hsva::new(hue, x, 1.0 - y, 1.0).into();
+    let position = vec2(hsva.s, 1.0 - hsva.v);
+    if let Some(chosen) = draw_gradient(ui, vec2(220.0, 150.0), [16, 16], shade, position) {
+        (hsva.s, hsva.v) = (chosen.x, 1.0 - chosen.y);
+    }
+    let rainbow = |x: f32, _: f32| Hsva::new(x, 1.0, 1.0, 1.0).into();
+    let position = vec2(hue, 0.5);
+    if let Some(chosen) = draw_gradient(ui, vec2(220.0, 16.0), [36, 1], rainbow, position) {
+        hsva.h = chosen.x;
+    }
+    // Not each time: a color that is only shown must stay exactly as it is.
+    if hsva != shown {
+        *color = hsva.into();
+    }
+    ui.data_mut(|data| data.insert_temp(id, hsva));
+}
+
+/// Draws the colors that `color` gives for each place from (0, 0) to (1, 1), with a circle at
+/// `position`. Returns the place under the mouse while the button is down.
+fn draw_gradient(
+    ui: &mut Ui,
+    size: Vec2,
+    cells: [u32; 2],
+    color: impl Fn(f32, f32) -> Color32,
+    position: Vec2,
+) -> Option<Vec2> {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::CLICK | Sense::DRAG);
+    let response = response.on_hover_cursor(CursorIcon::Crosshair);
+    let [columns, rows] = cells;
+    let mut mesh = Mesh::default();
+    for row in 0..=rows {
+        for column in 0..=columns {
+            let place = vec2(column as f32 / columns as f32, row as f32 / rows as f32);
+            mesh.colored_vertex(rect.min + place * size, color(place.x, place.y));
+            if row < rows && column < columns {
+                let corner = row * (columns + 1) + column;
+                let below = corner + columns + 1;
+                mesh.add_triangle(corner, corner + 1, below);
+                mesh.add_triangle(corner + 1, below, below + 1);
+            }
+        }
+    }
+    let painter = ui.painter();
+    painter.add(Shape::mesh(mesh));
+    let center = rect.min + position * size;
+    painter.circle(
+        center,
+        7.0,
+        color(position.x, position.y),
+        Stroke::new(2.0, theme::TEXT),
+    );
+    let mouse = response
+        .is_pointer_button_down_on()
+        .then(|| response.interact_pointer_pos())??;
+    Some(((mouse - rect.min) / size).clamp(Vec2::ZERO, Vec2::splat(1.0)))
+}
+
+/// Draws a circle with a name. Without a color it has all of them.
+fn draw_swatch(ui: &mut Ui, name: &str, color: Option<Color32>, chosen: bool) -> Response {
+    const RADIUS: f32 = 17.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(62.0, 66.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, name));
+    let ctx = ui.ctx();
+    let hover = ctx.animate_bool(response.id.with("hover"), response.hovered());
+    let choice = ctx.animate_bool_responsive(response.id.with("chosen"), chosen);
+
+    let painter = ui.painter();
+    let center = rect.center_top() + vec2(0.0, 24.0);
+    let radius = RADIUS + hover * (1.0 - choice) * 1.5;
+    match color {
+        Some(color) => {
+            painter.circle_filled(center, radius, color);
+        }
+        None => {
+            painter.add(color_wheel(center, radius));
+        }
+    }
+    painter.circle_stroke(center, radius, Stroke::new(1.0, theme::PANEL_BORDER));
+    // The mouse and the keyboard have their own signs, so that both can be seen on a chosen one.
+    let ring = theme::accent(ui).gamma_multiply(choice);
+    painter.circle_stroke(center, RADIUS + 4.0, Stroke::new(2.0, ring));
+    if response.has_focus() {
+        painter.circle_stroke(center, RADIUS + 6.5, Stroke::new(1.5, theme::TEXT));
+    }
+    let check = color.map_or(theme::text_on(Color32::WHITE), theme::text_on);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        "\u{e182}",
+        theme::icon(17.0),
+        check.gamma_multiply(choice),
+    );
+    painter.text(
+        rect.center_top() + vec2(0.0, 57.0),
+        Align2::CENTER_CENTER,
+        name,
+        FontId::proportional(12.5),
+        theme::MUTED.lerp_to_gamma(theme::TEXT, choice.max(hover)),
+    );
+    response
+}
+
+/// A circle with every hue around a white middle.
+fn color_wheel(center: Pos2, radius: f32) -> Shape {
+    const PARTS: u32 = 48;
+    let mut wheel = Mesh::default();
+    wheel.colored_vertex(center, Color32::WHITE);
+    for part in 0..=PARTS {
+        let turn = part as f32 / PARTS as f32;
+        let edge = center + Vec2::angled(turn * TAU) * radius;
+        wheel.colored_vertex(edge, Hsva::new(turn, 0.75, 1.0, 1.0).into());
+    }
+    for part in 1..=PARTS {
+        wheel.add_triangle(0, part, part + 1);
+    }
+    Shape::mesh(wheel)
+}
+
+/// Draws the sizes of the interface next to each other. The mark slides to the chosen one.
+fn draw_sizes(ui: &mut Ui, size: &mut InterfaceSize) {
+    const WIDTH: f32 = 62.0;
+    let count = INTERFACE_SIZES.len() as f32;
+    let (area, _) = ui.allocate_exact_size(vec2(WIDTH * count + 6.0, 34.0), Sense::hover());
+    let border = Stroke::new(1.0, theme::PANEL_BORDER);
+    ui.painter()
+        .rect(area, 10, theme::PANEL, border, StrokeKind::Inside);
+    let part = |index: f32| {
+        let left_top = area.min + vec2(3.0 + index * WIDTH, 3.0);
+        Rect::from_min_size(left_top, vec2(WIDTH, 28.0))
+    };
+    let index = INTERFACE_SIZES.iter().position(|other| other == size);
+    let index = theme::glide(
+        ui.ctx(),
+        ui.scope_id().with("size"),
+        index.unwrap_or(0) as f32,
+    );
+    draw_mark(ui, part(index));
+    for (index, option) in INTERFACE_SIZES.into_iter().enumerate() {
+        let rect = part(index as f32);
+        let response = ui
+            .interact(rect, ui.scope_id().with(option.name), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let chosen = option == *size;
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, chosen, option.name));
+        if response.has_focus() {
+            let ring = Stroke::new(1.5, theme::TEXT);
+            ui.painter().rect_stroke(rect, 9, ring, StrokeKind::Inside);
+        }
+        let color = if chosen || response.hovered() {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        };
+        let font = FontId::proportional(13.0);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            option.name,
+            font,
+            color,
+        );
+        if response.clicked() {
+            *size = option;
+        }
+    }
+}
+
 /// Draws a switch that slides when it is clicked.
 fn draw_toggle(ui: &mut Ui, is_on: &mut bool, name: &str) {
     let (rect, response) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
@@ -497,15 +822,19 @@ fn draw_toggle(ui: &mut Ui, is_on: &mut bool, name: &str) {
     response.widget_info(|| WidgetInfo::selected(Role::Switch, true, *is_on, name));
 
     let painter = ui.painter();
-    let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
-    painter.rect_filled(rect, 12, theme::button_color(*is_on, hovered, pressed));
+    let position = ui.ctx().animate_bool_responsive(response.id, *is_on);
+    let hover = ui
+        .ctx()
+        .animate_bool(response.id.with("hover"), response.hovered());
+    let off = theme::CONTROL.lerp_to_gamma(theme::DISABLED, 0.3 + 0.3 * hover);
+    let fill = off.lerp_to_gamma(theme::accent(ui), position);
+    painter.rect_filled(rect, 12, fill);
     if response.has_focus() {
         let ring = Stroke::new(1.5, theme::TEXT);
         painter.rect_stroke(rect.expand(2.0), 14, ring, StrokeKind::Outside);
     }
-    let position = ui.ctx().animate_bool_responsive(response.id, *is_on);
     let x = egui::lerp(rect.left() + 12.0..=rect.right() - 12.0, position);
-    let color = if *is_on { theme::TEXT } else { theme::MUTED };
+    let color = theme::MUTED.lerp_to_gamma(theme::on_accent(ui), position);
     painter.circle_filled(pos2(x, rect.center().y), 8.5, color);
 }
 
@@ -532,7 +861,8 @@ fn draw_key_row(ui: &mut Ui, action: &str, keys: &str) {
 
 fn draw_separator(ui: &mut Ui) {
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(line, 0, theme::BORDER);
+    ui.painter()
+        .rect_filled(line, 0, theme::PANEL_BORDER.gamma_multiply(0.7));
 }
 
 /// Draws the card of a translation as it looks on the screen, with the same width.
@@ -547,7 +877,7 @@ fn draw_preview(ui: &mut Ui, text_size: f32) {
     let size = vec2(space, height + 2.0 * MARGIN);
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
     let card = Rect::from_center_size(area.center(), vec2(width, height));
-    theme::floating_surface(ui.painter(), card);
+    theme::floating_surface(ui.painter(), card, None, theme::accent(ui));
     let right_top = pos2(card.right() - popup::PADDING, card.top() + popup::PADDING);
     text.draw(ui.painter(), right_top, theme::TEXT);
 }

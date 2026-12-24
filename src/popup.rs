@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use eframe::egui::{
     self, Align2, CursorIcon, FontId, Galley, Id, Painter, Rect, ScrollArea, Sense, Spinner,
-    UiBuilder, pos2, vec2,
+    UiBuilder, pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 
 use crate::{arabic, clipboard, theme};
@@ -23,6 +23,8 @@ pub const PADDING: f32 = 16.0;
 const LOADING_HEIGHT: f32 = 28.0;
 const BUTTON_HEIGHT: f32 = 30.0;
 const BUTTON_GAP: f32 = 8.0;
+/// How far the card moves while it appears.
+const SLIDE: f32 = 10.0;
 /// How long a copy button shows its result.
 const COPIED_SECONDS: f64 = 1.5;
 
@@ -36,6 +38,9 @@ pub struct Popup {
     /// that the model reads is not exact.
     original: Option<String>,
     copied: Option<Copied>,
+    /// When the card appeared, and when its text did.
+    since: Option<f64>,
+    text_since: f64,
     /// The thread of a bubble sees when this is gone.
     _open: Arc<()>,
 }
@@ -158,6 +163,8 @@ impl Popup {
             state,
             original: None,
             copied: None,
+            since: None,
+            text_since: 0.0,
             _open: open,
         }
     }
@@ -184,9 +191,15 @@ impl Popup {
         selection: Rect,
         toolbar: Rect,
         screen: Rect,
+        glass: Option<theme::Glass>,
     ) -> (Rect, bool) {
         self.receive();
 
+        let now = ui.input(|input| input.time);
+        let since = *self.since.get_or_insert(now);
+        let appeared = theme::progress(ui.ctx(), since);
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(screen));
+        ui.multiply_opacity(appeared);
         let painter = ui.painter().clone();
         let text_width = WIDTH - 2.0 * PADDING;
         let mut is_new = false;
@@ -197,6 +210,9 @@ impl Popup {
                 translation, text, ..
             } => {
                 is_new = text.is_none();
+                if is_new {
+                    self.text_since = now;
+                }
                 Body::Arabic(text.get_or_insert_with(|| {
                     arabic::layout(&painter, translation, text_size, text_width)
                 }))
@@ -209,14 +225,19 @@ impl Popup {
             )),
         };
 
-        let height = body.height() + 3.0 * PADDING + BUTTON_HEIGHT;
-        let card = card_rect(selection, toolbar, screen, height);
-        theme::floating_surface(&painter, card);
+        let height = (body.height() + 3.0 * PADDING + BUTTON_HEIGHT).min(MAX_HEIGHT);
+        let id = Id::unique("card height").with(since.to_bits());
+        let moving_height = theme::glide(ui.ctx(), id, height);
+        let card = card_rect(selection, toolbar, screen, moving_height)
+            .translate(vec2(0.0, (1.0 - appeared) * SLIDE));
+        theme::floating_surface(&painter, card, glass, theme::accent(ui));
 
         let inside = card.shrink(PADDING);
         let buttons_top = inside.bottom() - BUTTON_HEIGHT;
         let body_rect = Rect::from_min_max(inside.min, pos2(inside.right(), buttons_top - PADDING));
-        body.draw(ui, body_rect, is_new);
+        let text_appeared = theme::progress(ui.ctx(), self.text_since);
+        let is_moving = moving_height != height;
+        body.draw(ui, body_rect, is_new, text_appeared, is_moving);
         let close = self.draw_buttons(ui, inside, buttons_top);
         (card, close)
     }
@@ -349,11 +370,20 @@ impl Body<'_> {
         }
     }
 
-    fn draw(&self, ui: &mut egui::Ui, rect: Rect, scroll_to_top: bool) {
+    fn draw(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        scroll_to_top: bool,
+        opacity: f32,
+        is_moving: bool,
+    ) {
         if let Body::Loading(label) = self {
             let spinner =
                 Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(18.0, 18.0));
-            Spinner::new().color(theme::ACCENT).paint_at(ui, spinner);
+            Spinner::new()
+                .color(theme::accent(ui))
+                .paint_at(ui, spinner);
             ui.painter().text(
                 pos2(rect.left() + 30.0, rect.center().y),
                 Align2::LEFT_CENTER,
@@ -367,9 +397,14 @@ impl Body<'_> {
         // Wider than the text, so that the scroll bar is in the padding and not on the text.
         let area_rect = rect.with_max_x(rect.right() + PADDING - 4.0);
         ui.scope_builder(UiBuilder::new().max_rect(area_rect), |ui| {
+            ui.multiply_opacity(opacity);
             let mut area = ScrollArea::vertical()
                 .id_salt("translation")
                 .auto_shrink(false);
+            if is_moving {
+                // The text only seems too long, because the card is still growing.
+                area = area.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+            }
             if scroll_to_top {
                 area = area.vertical_scroll_offset(0.0);
             }
@@ -403,13 +438,11 @@ fn button(ui: &egui::Ui, rect: Rect, id: &str, label: &str, enabled: bool) -> bo
         Sense::hover()
     };
     let response = ui.interact(rect, Id::unique(id), sense);
-    let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
-    let (background, foreground) = if enabled {
-        (theme::button_color(false, hovered, pressed), theme::TEXT)
+    let foreground = if enabled {
+        theme::button(ui, rect, &response, theme::ButtonKind::Normal)
     } else {
-        (theme::SURFACE, theme::DISABLED)
+        theme::DISABLED
     };
-    ui.painter().rect_filled(rect, 8, background);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
