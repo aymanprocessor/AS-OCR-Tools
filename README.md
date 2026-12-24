@@ -23,11 +23,14 @@ hash with `SHA256SUMS.txt` if you want to be sure.
 | Key | Action |
 |---|---|
 | Ctrl+Alt+T | Select an area, from any program |
-| Enter | Translate the bubble |
+| Enter | Translate the bubble, or try again after an error |
 | T | Translate plain text |
 | Ctrl+C | Copy the text |
 | Ctrl+S | Save as PNG |
 | Esc | Cancel |
+
+The bubble is translated as soon as you release the mouse. Settings > Translation can change this to
+plain text, or to nothing until you press a key.
 
 Settings and Quit are in the menu of the icon. Only the primary monitor is captured.
 

@@ -68,8 +68,8 @@ default folder under Program Files (each `--lang` needs its
 ```mermaid
 flowchart LR
     A[Capture screen] --> B[Select area and crop]
-    B -->|Translate text, T| C[OCR] --> D[Translate] --> E[Show result]
-    B -->|Translate bubble, Enter| F[Translate the image] --> E
+    B -->|Translate text: T| C[OCR] --> D[Translate] --> E[Show result]
+    B -->|Translate bubble: by itself, or Enter| F[Translate the image] --> E
     F --> G[Check in the background] -->|only if clearly better| E
 ```
 
@@ -112,7 +112,9 @@ src/
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
   `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
-- `select` uses `popup` and `settings`. `popup` uses `clipboard`. `settings_window` uses `settings`, `hotkey`, `startup`, `ocr` and
+- The translation starts when the mouse is released (`Selector::finish_drag()`), and again after each
+  change of the selection. "After selecting an area" in the settings chooses which one, or none.
+- `select` uses `popup` and `settings`. `settings` uses `popup` only for `Kind`. `popup` uses `clipboard`. `settings_window` uses `settings`, `hotkey`, `startup`, `ocr` and
   `popup`, for the size of the preview. All windows use `theme`, and Arabic text goes through `arabic`.
 - Every color is in `theme.rs`. Do not write a color in another module, except the white and black of
   the selection on the captured screen.

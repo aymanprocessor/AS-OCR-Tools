@@ -16,7 +16,8 @@ use eframe::egui::{
 use crate::about::About;
 use crate::hotkey::Hotkey;
 use crate::settings::{
-    self, Font, INTERFACE_SIZES, InterfaceFont, InterfaceSize, MAX_SIZE, MIN_SIZE, Settings,
+    self, AFTER_SELECTING, Font, INTERFACE_SIZES, InterfaceFont, InterfaceSize, MAX_SIZE, MIN_SIZE,
+    Settings,
 };
 use crate::theme::{self, ButtonKind};
 use crate::{arabic, ocr, popup, startup, translate};
@@ -525,10 +526,17 @@ impl Window {
 
     fn draw_translation(&self, ui: &mut Ui, chosen: &mut Settings) {
         let default = Settings::default();
-        let is_changed = (chosen.language, chosen.correct) != (default.language, default.correct);
+        let values = |settings: &Settings| {
+            (
+                settings.language,
+                settings.after_selecting,
+                settings.correct,
+            )
+        };
+        let is_changed = values(chosen) != values(&default);
         let description = "The translation is always into Arabic.";
         if draw_header(ui, "Translation", description, is_changed) {
-            (chosen.language, chosen.correct) = (default.language, default.correct);
+            (chosen.language, chosen.after_selecting, chosen.correct) = values(&default);
         }
         self.draw_error(ui);
         let name_of = |wanted: &str| {
@@ -559,6 +567,23 @@ impl Window {
             );
             ui.label(RichText::new(note).size(13.0).color(theme::ERROR));
         }
+        draw_group(ui, "Selection", |ui| {
+            let description = "Starts when you release the mouse";
+            draw_row(ui, "After selecting an area", description, |ui| {
+                let name = AFTER_SELECTING
+                    .iter()
+                    .find(|(kind, ..)| *kind == chosen.after_selecting)
+                    .map_or("", |(.., name)| name);
+                ComboBox::from_id_salt("after selecting")
+                    .width(180.0)
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (kind, _, name) in AFTER_SELECTING {
+                            ui.selectable_value(&mut chosen.after_selecting, kind, name);
+                        }
+                    });
+            });
+        });
         draw_group(ui, "Bubbles", |ui| {
             let description = "Replace a translation when a better one is found";
             draw_row(ui, "Automatic correction", description, |ui| {

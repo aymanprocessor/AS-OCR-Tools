@@ -7,6 +7,7 @@ use eframe::egui::Color32;
 use serde_json::{Value, json};
 
 use crate::hotkey::Hotkey;
+use crate::popup::Kind;
 use crate::{arabic, theme, translate};
 
 /// A font that comes with Windows or Office and has Arabic letters.
@@ -89,6 +90,14 @@ pub const INTERFACE_SIZES: [InterfaceSize; 4] = [
 ];
 const DEFAULT_INTERFACE_SIZE: InterfaceSize = interface_size("Default", 1.0);
 
+/// What starts by itself once an area is selected, its name in the file, and its name in the
+/// settings window. `None` only shows the toolbar. The first one is the default.
+pub const AFTER_SELECTING: [(Option<Kind>, &str, &str); 3] = [
+    (Some(Kind::Bubble), "bubble", "Translate bubble"),
+    (Some(Kind::Text), "text", "Translate text"),
+    (None, "toolbar", "Show the toolbar only"),
+];
+
 const DEFAULT_SIZE: f32 = 18.0;
 pub const MIN_SIZE: f32 = 12.0;
 pub const MAX_SIZE: f32 = 40.0;
@@ -101,6 +110,8 @@ pub struct Settings {
     pub size: f32,
     /// Opens the selection from any program.
     pub hotkey: Hotkey,
+    /// One of `AFTER_SELECTING`.
+    pub after_selecting: Option<Kind>,
     /// Whether the translation of a bubble is checked in the background.
     pub correct: bool,
     /// The Tesseract code of the language to translate from.
@@ -118,6 +129,7 @@ impl Default for Settings {
             font: FONTS[0],
             size: DEFAULT_SIZE,
             hotkey: Hotkey::default(),
+            after_selecting: AFTER_SELECTING[0].0,
             correct: true,
             language: translate::SOURCES[0].0,
             accent: theme::ACCENTS[0].1,
@@ -155,6 +167,10 @@ impl Settings {
                 .as_str()
                 .and_then(Hotkey::parse)
                 .unwrap_or(default.hotkey),
+            after_selecting: AFTER_SELECTING
+                .into_iter()
+                .find(|(_, name, _)| saved["after_selecting"] == *name)
+                .map_or(default.after_selecting, |(kind, ..)| kind),
             correct: saved["correct"].as_bool().unwrap_or(default.correct),
             language: translate::SOURCES
                 .into_iter()
@@ -180,10 +196,15 @@ impl Settings {
     }
 
     fn to_json(self) -> Value {
+        let after_selecting = AFTER_SELECTING
+            .into_iter()
+            .find(|(kind, ..)| *kind == self.after_selecting)
+            .map(|(_, name, _)| name);
         json!({
             "font": self.font.name,
             "size": self.size,
             "hotkey": self.hotkey.to_string(),
+            "after_selecting": after_selecting,
             "correct": self.correct,
             "language": self.language,
             "accent": self.accent.to_hex(),
@@ -254,6 +275,7 @@ mod tests {
             font: FONTS[4],
             size: 25.0,
             hotkey: Hotkey::parse("Alt+Shift+F2").unwrap(),
+            after_selecting: None,
             correct: false,
             language: "spa",
             accent: Color32::from_rgb(1, 2, 254),
@@ -262,6 +284,17 @@ mod tests {
             check_updates: false,
         };
         assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);
+    }
+
+    #[test]
+    fn every_action_after_selecting_comes_back() {
+        for (after_selecting, ..) in AFTER_SELECTING {
+            let settings = Settings {
+                after_selecting,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.to_json().to_string()), settings);
+        }
     }
 
     #[test]
@@ -284,6 +317,8 @@ mod tests {
             "{}",
             r#"{"font":"Comic Sans","size":"big"}"#,
             r#"{"hotkey":"T","correct":"no","language":"ara"}"#,
+            r#"{"after_selecting":"save"}"#,
+            r#"{"after_selecting":null}"#,
             r##"{"accent":"#12","interface_font":"Comic Sans","interface_size":2,"check_updates":1}"##,
         ] {
             assert_eq!(Settings::parse(text), Settings::default(), "{text}");

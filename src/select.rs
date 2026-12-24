@@ -132,6 +132,7 @@ pub fn select_region(
                 tasks: Arc::new(tasks),
                 font_error,
                 text_size: settings.text_size(),
+                after_selecting: settings.after_selecting,
                 texture: None,
                 blurred: None,
                 toolbar_since: None,
@@ -154,6 +155,8 @@ struct Selector<'a> {
     font_error: Option<String>,
     /// The font size of the translation.
     text_size: f32,
+    /// The translation that starts by itself after a drag, if any.
+    after_selecting: Option<Kind>,
     /// Loaded in the first frame: before it, egui does not know the largest size that the GPU
     /// accepts and refuses images wider than 2048 pixels.
     texture: Option<TextureHandle>,
@@ -320,7 +323,7 @@ impl Selector<'_> {
             self.set_region(drag.apply(end, self.image.dimensions()));
         }
         if released {
-            self.drag = None;
+            self.finish_drag(ctx);
         }
 
         let icon = match &self.drag {
@@ -329,6 +332,17 @@ impl Selector<'_> {
             None => cursor_icon(self.drag_kind_at(position, screen)),
         };
         ctx.set_cursor_icon(icon);
+    }
+
+    /// Ends the drag, and starts the chosen translation if the selection has none. A click does not
+    /// change the selection, so its card is still there.
+    fn finish_drag(&mut self, ctx: &egui::Context) {
+        if self.drag.take().is_some()
+            && self.popup.is_none()
+            && let (Some(region), Some(kind)) = (self.region, self.after_selecting)
+        {
+            self.translate(ctx, region, kind);
+        }
     }
 
     /// Where the toolbar is. It is hidden without a selection and during a drag.
@@ -804,6 +818,7 @@ mod tests {
             }),
             font_error: None,
             text_size: 18.0,
+            after_selecting: None,
             texture: None,
             blurred: None,
             toolbar_since: None,
@@ -835,6 +850,78 @@ mod tests {
             popup.kind(),
             Kind::Bubble,
             "the other button replaces the card"
+        );
+    }
+
+    /// Drags from `start` to `end`, in image pixels, on a selector that already has `region`.
+    /// Returns the kind of the card after each release: first the drag, then a click on the
+    /// selection, and then a move of the selection.
+    fn kinds_after_drags(after_selecting: Option<Kind>, end: (u32, u32)) -> [Option<Kind>; 3] {
+        let image = RgbaImage::new(IMAGE.0, IMAGE.1);
+        let mut outcome = None;
+        let mut selector = Selector {
+            image: &image,
+            tasks: Arc::new(Tasks {
+                read_text: Box::new(|_| Ok("text".to_owned())),
+                translate: Box::new(|text| Ok(text.to_owned())),
+                translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
+                correct_bubble: None,
+            }),
+            font_error: None,
+            text_size: 18.0,
+            after_selecting,
+            texture: None,
+            blurred: None,
+            toolbar_since: None,
+            region: None,
+            drag: None,
+            popup: None,
+            card: None,
+            outcome: &mut outcome,
+        };
+        let ctx = egui::Context::default();
+        let start = (100, 200);
+        let moved = (end.0 + 50, end.1 + 50);
+        [
+            (DragKind::New, start, end),
+            (DragKind::Move, end, end),
+            (DragKind::Move, end, moved),
+        ]
+        .map(|(kind, start, end)| {
+            let drag = Drag {
+                start,
+                original: selector.region,
+                kind,
+            };
+            let had_card = selector.popup.is_some();
+            let region = drag.apply(end, IMAGE);
+            let is_changed = region != selector.region;
+            selector.drag = Some(drag);
+            selector.set_region(region);
+            assert_eq!(
+                selector.popup.is_some(),
+                had_card && !is_changed,
+                "nothing starts during the drag, and a click keeps the card"
+            );
+            selector.finish_drag(&ctx);
+            assert!(selector.drag.is_none());
+            selector.popup.as_ref().map(Popup::kind)
+        })
+    }
+
+    #[test]
+    fn chosen_translation_starts_after_each_drag() {
+        for kind in [Some(Kind::Bubble), Some(Kind::Text), None] {
+            assert_eq!(kinds_after_drags(kind, (400, 600)), [kind; 3]);
+        }
+    }
+
+    #[test]
+    fn nothing_starts_without_a_selection() {
+        assert_eq!(
+            kinds_after_drags(Some(Kind::Bubble), (103, 203)),
+            [None; 3],
+            "the drag was too small"
         );
     }
 
