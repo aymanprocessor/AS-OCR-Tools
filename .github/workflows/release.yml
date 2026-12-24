@@ -1,9 +1,10 @@
 # Builds, signs and publishes a version when its tag is pushed, such as v0.2.0.
-# Started by hand it only builds and tests.
+# Other pushes only build and test.
 name: Release
 
 on:
   push:
+    branches: [master]
     tags: ["v*"]
   workflow_dispatch:
 

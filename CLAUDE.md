@@ -233,7 +233,7 @@ The repository is `aymanprocessor/AS-OCR-Tools`, and it is public.
 1. Change `version` in `Cargo.toml`, and write about it in `docs/RELEASE_NOTES.md`. Commit.
 2. Push the commit, and then the tag `v<version>`. Ask me before each push.
 3. `.github/workflows/release.yml` tests and builds. In a second job, `scripts/release.ps1` signs the
-   program and writes `latest.json`. Started by hand, the workflow only tests and builds.
+   program and writes `latest.json`. For a push to `master` the workflow only tests and builds.
 
 - The secret key is in the GitHub secret `UPDATE_KEY`, and I keep a copy. Never read it. If it is
   lost, installed programs cannot be updated any more. It has no password, because `rsign` reads one
