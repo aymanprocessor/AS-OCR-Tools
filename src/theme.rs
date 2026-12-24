@@ -10,8 +10,8 @@ use eframe::egui::{
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMSBT_TRANSIENTWINDOW, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Controls::MARGINS;
@@ -52,6 +52,9 @@ const DARK_TEXT: Color32 = Color32::from_rgb(16, 17, 22);
 pub const CONTROL: Color32 = Color32::from_rgb(38, 39, 50);
 const CONTROL_HOVERED: Color32 = Color32::from_rgb(54, 55, 70);
 const CONTROL_PRESSED: Color32 = Color32::from_rgb(31, 32, 41);
+/// The button that closes a window, under the mouse. Red, as in every Windows program.
+const CLOSE_HOVERED: Color32 = Color32::from_rgb(196, 43, 28);
+const CLOSE_PRESSED: Color32 = Color32::from_rgb(158, 36, 24);
 
 /// The "regular" Phosphor icons, <https://phosphoricons.com>, MIT license.
 const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
@@ -165,11 +168,13 @@ pub fn ambient_light(painter: &Painter, rect: Rect, accent: Color32) {
 /// Only what the window leaves transparent shows it.
 pub fn use_glass_windows() -> bool {
     unsafe extern "system" fn change(window: HWND, result: LPARAM) -> BOOL {
+        // From the bottom, up past the top. A margin at the top would bring back the buttons of
+        // the title bar of Windows.
         let everywhere = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 30_000,
         };
         let set = |attribute: i32, value: u32| {
             // SAFETY: Windows gave the handle, and both attributes are 4 bytes long.
@@ -180,8 +185,8 @@ pub fn use_glass_windows() -> bool {
         let is_done = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW as u32) >= 0
             // SAFETY: Windows gave the handle, and `everywhere` lives during the call.
             && unsafe { DwmExtendFrameIntoClientArea(window, &everywhere) } >= 0;
-        // The title bar is glass too, instead of the color that Windows gives it.
-        set(DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE);
+        // Without the title bar of Windows the corners would be square.
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND as u32);
         if is_done {
             // SAFETY: this is the address of `is_glass` below, which outlives the call.
             unsafe { *(result as *mut bool) = true };
@@ -261,6 +266,8 @@ pub enum ButtonKind {
     Normal,
     /// Has a background only under the mouse.
     Flat,
+    /// Like `Flat`, but red.
+    Close,
 }
 
 /// Draws the background of a button, and returns the color of its text.
@@ -274,6 +281,7 @@ pub fn button(ui: &Ui, rect: Rect, response: &Response, kind: ButtonKind) -> Col
         ),
         ButtonKind::Normal => (CONTROL, CONTROL_HOVERED, CONTROL_PRESSED),
         ButtonKind::Flat => (Color32::TRANSPARENT, CONTROL_HOVERED, CONTROL_PRESSED),
+        ButtonKind::Close => (Color32::TRANSPARENT, CLOSE_HOVERED, CLOSE_PRESSED),
     };
     let hover = ui
         .ctx()

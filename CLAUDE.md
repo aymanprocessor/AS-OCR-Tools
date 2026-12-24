@@ -118,6 +118,9 @@ src/
 - Glass: the settings window is transparent and Windows 11 blurs the desktop behind it (without that,
   the window is opaque). `PrintWindow` does not capture it. The toolbar and the card use a small
   blurred copy of the captured screen (5 ms for 2560x1440).
+- The settings window has no title bar of Windows. `settings_window.rs` draws the buttons, and Windows
+  still does the moving and resizing (`StartDrag`, `BeginResize`), so snapping works. A top margin in
+  `DwmExtendFrameIntoClientArea` brings the old buttons back, faintly, behind ours.
 - Animate only through `theme::progress()`, `theme::glide()` and egui's `animate_bool()`. All of them
   stop when "Animation effects" is off in Windows.
 - egui's color picker has a copy button that does nothing here, so `settings_window.rs` draws its own.

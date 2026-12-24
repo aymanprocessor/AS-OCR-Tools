@@ -7,19 +7,25 @@ use std::thread;
 use anyhow::{Context, Result, anyhow};
 use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, ComboBox, CursorIcon, Event, FontId, Frame,
-    Id, Key, Label, Layout, Margin, Mesh, Panel, PopupCloseBehavior, Pos2, Rect, Response,
-    RichText, Role, ScrollArea, Sense, Shape, Slider, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
-    ViewportBuilder, ViewportCommand, WidgetInfo, epaint::Hsva, pos2, vec2,
+    Id, Key, Label, Layout, Margin, Mesh, Panel, PointerButton, PopupCloseBehavior, Pos2, Rangef,
+    Rect, ResizeDirection, Response, RichText, Role, ScrollArea, Sense, Shape, Slider, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand, WidgetInfo, epaint::Hsva,
+    pos2, vec2,
 };
 
 use crate::hotkey::Hotkey;
 use crate::settings::{
     self, Font, INTERFACE_SIZES, InterfaceFont, InterfaceSize, MAX_SIZE, MIN_SIZE, Settings,
 };
-use crate::{arabic, ocr, popup, startup, theme, translate};
+use crate::theme::{self, ButtonKind};
+use crate::{arabic, ocr, popup, startup, translate};
 
 const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 440.0];
+/// The strip at the top that moves the window.
+const TITLE_HEIGHT: f32 = 48.0;
+/// How near to its edge the mouse can resize the window.
+const EDGE: f32 = 5.0;
 const SIDEBAR_WIDTH: f32 = 210.0;
 const PAGE_BUTTON_HEIGHT: f32 = 38.0;
 const ROW_HEIGHT: f32 = 68.0;
@@ -49,6 +55,8 @@ pub fn show() -> Result<()> {
     let mut viewport = ViewportBuilder::default()
         .with_inner_size(WINDOW_SIZE.map(|side| side * scale))
         .with_min_inner_size(MIN_WINDOW_SIZE.map(|side| side * scale))
+        // The window draws its own title bar.
+        .with_decorations(false)
         .with_transparent(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/tray.png")) {
         viewport = viewport.with_icon(icon);
@@ -153,6 +161,8 @@ impl eframe::App for Window {
             ui.painter().rect_filled(part, 0, color);
         }
         theme::ambient_light(ui.painter(), window, accent);
+        // Before everything else, so that what lies on the strip still gets its clicks.
+        move_window(ui, window.with_max_y(window.top() + TITLE_HEIGHT));
 
         Panel::left("pages")
             .exact_size(SIDEBAR_WIDTH)
@@ -160,10 +170,18 @@ impl eframe::App for Window {
             .show_separator_line(false)
             .frame(Frame::new().inner_margin(12))
             .show(ui, |ui| self.draw_sidebar(ui));
-        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+        let title = Margin {
+            top: TITLE_HEIGHT as i8,
+            ..Margin::ZERO
+        };
+        let frame = Frame::new().inner_margin(title);
+        CentralPanel::default().frame(frame).show(ui, |ui| {
             ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(32, 26))
+                    .inner_margin(Margin {
+                        top: 4,
+                        ..Margin::symmetric(32, 26)
+                    })
                     .show(ui, |ui| {
                         let appeared = theme::progress(ui.ctx(), self.page_since);
                         ui.multiply_opacity(appeared);
@@ -172,6 +190,133 @@ impl eframe::App for Window {
                     });
             });
         });
+        draw_window_buttons(ui, window);
+        // Last, so that the edge wins over what touches it.
+        resize_window(ui, window);
+    }
+}
+
+fn is_maximized(ui: &Ui) -> bool {
+    ui.input(|input| input.viewport().maximized == Some(true))
+}
+
+/// Moves the window with the strip `title`. Windows does the moving, so it also snaps.
+fn move_window(ui: &Ui, title: Rect) {
+    let strip = ui.interact(title, Id::unique("title"), Sense::CLICK | Sense::DRAG);
+    if strip.double_clicked() {
+        ui.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized(ui)));
+    } else if strip.drag_started_by(PointerButton::Primary) {
+        ui.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
+/// Draws the buttons at the top right. As in other programs, Tab does not reach them.
+fn draw_window_buttons(ui: &Ui, window: Rect) {
+    const SIZE: Vec2 = vec2(40.0, 32.0);
+    let is_maximized = is_maximized(ui);
+    let (resize_icon, resize_name) = if is_maximized {
+        ("\u{e1ca}", "Restore")
+    } else {
+        ("\u{e45e}", "Maximize")
+    };
+    let mut right_top = window.right_top() + vec2(-8.0, 8.0);
+    for (icon, name, kind, command) in [
+        (
+            "\u{e4f6}",
+            "Close",
+            ButtonKind::Close,
+            ViewportCommand::Close,
+        ),
+        (
+            resize_icon,
+            resize_name,
+            ButtonKind::Flat,
+            ViewportCommand::Maximized(!is_maximized),
+        ),
+        (
+            "\u{e32a}",
+            "Minimize",
+            ButtonKind::Flat,
+            ViewportCommand::Minimized(true),
+        ),
+    ] {
+        let rect = Rect::from_min_size(right_top - vec2(SIZE.x, 0.0), SIZE);
+        right_top.x -= SIZE.x + 2.0;
+        let button = ui.interact(rect, Id::unique("window button").with(icon), Sense::CLICK);
+        button.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+        let color = theme::button(ui, rect, &button, kind);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            theme::icon(15.0),
+            color,
+        );
+        if button.on_hover_text(name).clicked() {
+            ui.send_viewport_cmd(command);
+        }
+    }
+}
+
+/// Lets the mouse resize the window at its edges and corners.
+fn resize_window(ui: &Ui, window: Rect) {
+    if is_maximized(ui) {
+        return;
+    }
+    let inside = window.shrink(EDGE);
+    let edge = |x: Rangef, y: Rangef| Rect::from_x_y_ranges(x, y);
+    let left = Rangef::new(window.left(), inside.left());
+    let right = Rangef::new(inside.right(), window.right());
+    let top = Rangef::new(window.top(), inside.top());
+    let bottom = Rangef::new(inside.bottom(), window.bottom());
+    let (width, height) = (inside.x_range(), inside.y_range());
+    for (rect, direction, cursor) in [
+        (
+            edge(width, top),
+            ResizeDirection::North,
+            CursorIcon::ResizeNorth,
+        ),
+        (
+            edge(width, bottom),
+            ResizeDirection::South,
+            CursorIcon::ResizeSouth,
+        ),
+        (
+            edge(left, height),
+            ResizeDirection::West,
+            CursorIcon::ResizeWest,
+        ),
+        (
+            edge(right, height),
+            ResizeDirection::East,
+            CursorIcon::ResizeEast,
+        ),
+        (
+            edge(left, top),
+            ResizeDirection::NorthWest,
+            CursorIcon::ResizeNorthWest,
+        ),
+        (
+            edge(right, top),
+            ResizeDirection::NorthEast,
+            CursorIcon::ResizeNorthEast,
+        ),
+        (
+            edge(left, bottom),
+            ResizeDirection::SouthWest,
+            CursorIcon::ResizeSouthWest,
+        ),
+        (
+            edge(right, bottom),
+            ResizeDirection::SouthEast,
+            CursorIcon::ResizeSouthEast,
+        ),
+    ] {
+        let id = Id::unique("edge").with(direction as u8);
+        let edge = ui.interact(rect, id, Sense::DRAG).on_hover_cursor(cursor);
+        if edge.drag_started_by(PointerButton::Primary) {
+            ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
     }
 }
 
@@ -210,7 +355,9 @@ fn draw_page_button(ui: &mut Ui, icon: &str, name: &str, chosen: bool) -> bool {
 
 impl Window {
     fn draw_sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(6.0);
+        // Selectable text would not let the mouse move the window.
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let icon = RichText::new("\u{e270}").font(theme::icon(22.0));
