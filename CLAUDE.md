@@ -83,7 +83,9 @@ src/
   background.rs  hotkey and tray icon; starts the selection as a new process (milestone 5)
   select.rs      window: image -> rectangle and action, chosen with the mouse (milestone 4)
   popup.rs       the card with the translation, inside that window (milestone 5)
-  settings.rs    font and size of the translation: the saved file and its window
+  settings.rs    what the user can change, and the file that keeps it
+  settings_window.rs  the window that changes the settings
+  theme.rs       colors, fonts and widget style of every window
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
   translate.rs   text -> translation (milestone 3); also the one function that talks to Ollama
@@ -99,8 +101,11 @@ src/
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
 - `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
   `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
-- `select` uses `popup`, `settings` and `arabic`. `popup` uses `arabic` and `clipboard`.
-  `settings` uses `arabic`.
+- `select` uses `popup` and `settings`. `popup` uses `clipboard`. `settings_window` uses `settings` and
+  `popup`, for the size of the preview. All windows use `theme`, and Arabic text goes through `arabic`.
+- Every color is in `theme.rs`. Do not write a color in another module, except the white and black of
+  the selection on the captured screen.
+- The settings window saves each change at once, so it has no Save button.
 - The settings are in `%LOCALAPPDATA%\OCR Translator\settings.json`. Each selection is a new process,
   so it reads them again. A wrong or missing value becomes the default and is not an error.
 - OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`

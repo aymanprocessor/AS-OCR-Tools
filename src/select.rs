@@ -2,15 +2,15 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CursorIcon, Event, FontData, FontDefinitions, FontFamily,
-    FontId, Id, Key, Painter, Pos2, Rect, Sense, Shadow, Shape, Stroke, TextureHandle, TextureId,
-    TextureOptions, Vec2, ViewportBuilder, ViewportCommand, pos2, vec2,
+    self, Align2, Color32, ColorImage, CursorIcon, Event, Id, Key, Painter, Pos2, Rect, Sense,
+    Shape, Stroke, TextureHandle, TextureId, TextureOptions, Vec2, ViewportBuilder,
+    ViewportCommand, pos2, vec2,
 };
 use xcap::image::RgbaImage;
 
-use crate::arabic;
 use crate::popup::{Kind, Popup};
 use crate::settings::Settings;
+use crate::theme;
 
 /// Shortest side of a selection, in image pixels.
 const MIN_SIDE: u32 = 10;
@@ -27,10 +27,6 @@ const BUTTON_GAP: f32 = 4.0;
 /// Width that the separator adds before the last button.
 const SEPARATOR_WIDTH: f32 = 9.0;
 const ICON_SIZE: f32 = 20.0;
-
-/// The "regular" Phosphor icons, <https://phosphoricons.com>, MIT license.
-const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
-const ICON_FAMILY: &str = "icons";
 
 /// The toolbar buttons: icon, tooltip and what they do.
 const BUTTONS: [(&str, &str, Command); 5] = [
@@ -126,14 +122,12 @@ pub fn select_region(
             let ctx = &creation.egui_ctx;
             // Ctrl+plus would enlarge the image, so it would no longer match the screen.
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
-            // The tooltips match the white toolbar whatever the Windows theme is.
-            ctx.set_theme(egui::Theme::Light);
             // Without the font only Translate fails.
             let (font, font_error) = match arabic_font {
                 Ok(font) => (Some(font), None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
-            ctx.set_fonts(fonts(font));
+            theme::apply(ctx, font);
             Ok(Box::new(Selector {
                 image,
                 tasks: Arc::new(tasks),
@@ -415,23 +409,6 @@ impl Handle {
     }
 }
 
-/// The default fonts, the icons and the Arabic font.
-fn fonts(arabic_font: Option<Vec<u8>>) -> FontDefinitions {
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        ICON_FAMILY.to_owned(),
-        Arc::new(FontData::from_static(ICONS)),
-    );
-    fonts.families.insert(
-        FontFamily::Name(ICON_FAMILY.into()),
-        vec![ICON_FAMILY.to_owned()],
-    );
-    if let Some(font) = arabic_font {
-        arabic::add_font(&mut fonts, font);
-    }
-    fonts
-}
-
 /// The command whose keys were pressed. Esc is handled apart, because it also works without a
 /// selection.
 fn shortcut(ctx: &egui::Context) -> Option<Command> {
@@ -454,14 +431,7 @@ fn shortcut(ctx: &egui::Context) -> Option<Command> {
 /// Draws the toolbar and returns the command of the clicked button, if any.
 fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
     let painter = ui.painter();
-    let shadow = Shadow {
-        offset: [0, 3],
-        blur: 16,
-        spread: 0,
-        color: Color32::from_black_alpha(90),
-    };
-    painter.add(shadow.as_shape(toolbar, 10));
-    painter.rect_filled(toolbar, 10, Color32::WHITE);
+    theme::floating_surface(painter, toolbar);
 
     let mut clicked = None;
     let mut left = toolbar.left() + TOOLBAR_PADDING;
@@ -469,7 +439,7 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
         if command == Command::Cancel {
             let x = left + (SEPARATOR_WIDTH - BUTTON_GAP) / 2.0;
             let y = toolbar.shrink(TOOLBAR_PADDING + 6.0).y_range();
-            painter.vline(x, y, Stroke::new(1.0, Color32::from_gray(210)));
+            painter.vline(x, y, Stroke::new(1.0, theme::BORDER));
             left += SEPARATOR_WIDTH;
         }
         let top = toolbar.top() + TOOLBAR_PADDING;
@@ -480,42 +450,23 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
         let button = ui
             .interact(rect, Id::unique(tooltip), Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
-        let (background, foreground) = button_colors(
-            command == Command::Translate(Kind::Bubble),
-            button.hovered(),
-            button.is_pointer_button_down_on(),
-        );
-        painter.rect_filled(rect, 7, background);
+        let main = command == Command::Translate(Kind::Bubble);
+        let (hovered, pressed) = (button.hovered(), button.is_pointer_button_down_on());
+        if main || hovered {
+            painter.rect_filled(rect, 8, theme::button_color(main, hovered, pressed));
+        }
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             icon,
-            FontId::new(ICON_SIZE, FontFamily::Name(ICON_FAMILY.into())),
-            foreground,
+            theme::icon(ICON_SIZE),
+            theme::TEXT,
         );
         if button.on_hover_text(tooltip).clicked() {
             clicked = Some(command);
         }
     }
     clicked
-}
-
-/// Background and icon color of a button. The main one is blue.
-fn button_colors(main: bool, hovered: bool, pressed: bool) -> (Color32, Color32) {
-    let background = match (main, hovered, pressed) {
-        (true, _, true) => Color32::from_rgb(29, 78, 216),
-        (true, true, _) => Color32::from_rgb(59, 130, 246),
-        (true, ..) => Color32::from_rgb(37, 99, 235),
-        (false, _, true) => Color32::from_gray(205),
-        (false, true, _) => Color32::from_gray(228),
-        (false, ..) => Color32::WHITE,
-    };
-    let foreground = if main {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(60)
-    };
-    (background, foreground)
 }
 
 /// Places the toolbar below the selection, above it if there is no room, or else inside it.

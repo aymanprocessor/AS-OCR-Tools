@@ -7,4 +7,6 @@ pub mod ocr;
 pub mod popup;
 pub mod select;
 pub mod settings;
+pub mod settings_window;
+pub mod theme;
 pub mod translate;

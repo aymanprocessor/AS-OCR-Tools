@@ -5,31 +5,26 @@ use std::time::Duration;
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, Galley, Id, Painter, Rect, ScrollArea, Sense,
-    Shadow, Spinner, UiBuilder, pos2, vec2,
+    self, Align2, CursorIcon, FontId, Galley, Id, Painter, Rect, ScrollArea, Sense, Spinner,
+    UiBuilder, pos2, vec2,
 };
 
-use crate::{arabic, clipboard};
+use crate::{arabic, clipboard, theme};
 
 // Sizes are in points.
-const WIDTH: f32 = 480.0;
+pub const WIDTH: f32 = 480.0;
 const MAX_HEIGHT: f32 = 360.0;
 /// With less room than this next to the selection, the card covers part of the selection.
 const MIN_HEIGHT: f32 = 160.0;
 /// Space between the card and the toolbar, the selection and the screen edge.
 const GAP: f32 = 8.0;
-const PADDING: f32 = 16.0;
+pub const PADDING: f32 = 16.0;
 /// Height of the line with the spinner.
 const LOADING_HEIGHT: f32 = 28.0;
 const BUTTON_HEIGHT: f32 = 30.0;
 const BUTTON_GAP: f32 = 8.0;
 /// How long a copy button shows its result.
 const COPIED_SECONDS: f64 = 1.5;
-
-const TEXT_COLOR: Color32 = Color32::from_gray(30);
-const ERROR_COLOR: Color32 = Color32::from_rgb(185, 28, 28);
-const CHECKING_COLOR: Color32 = Color32::from_gray(115);
-const CORRECTED_COLOR: Color32 = Color32::from_rgb(21, 128, 61);
 
 /// The card with the translation. Dropping it also drops the receiver, so the result of a
 /// request that is still running is ignored. The work on a bubble also stops.
@@ -202,21 +197,14 @@ impl Popup {
             State::Failed(message) => Body::Error(painter.layout(
                 message.clone(),
                 FontId::proportional(15.0),
-                ERROR_COLOR,
+                theme::ERROR,
                 text_width,
             )),
         };
 
         let height = body.height() + 3.0 * PADDING + BUTTON_HEIGHT;
         let card = card_rect(selection, toolbar, screen, height);
-        let shadow = Shadow {
-            offset: [0, 3],
-            blur: 16,
-            spread: 0,
-            color: Color32::from_black_alpha(90),
-        };
-        painter.add(shadow.as_shape(card, 10));
-        painter.rect_filled(card, 10, Color32::WHITE);
+        theme::floating_surface(&painter, card);
 
         let inside = card.shrink(PADDING);
         let buttons_top = inside.bottom() - BUTTON_HEIGHT;
@@ -322,8 +310,8 @@ impl Popup {
         }
         let note = match check {
             Check::None => None,
-            Check::Running => Some(("Checking…", CHECKING_COLOR)),
-            Check::Corrected => Some(("Corrected", CORRECTED_COLOR)),
+            Check::Running => Some(("Checking…", theme::MUTED)),
+            Check::Corrected => Some(("Corrected", theme::SUCCESS)),
         };
         if let Some((text, color)) = note {
             ui.painter().text(
@@ -362,15 +350,13 @@ impl Body<'_> {
         if let Body::Loading(label) = self {
             let spinner =
                 Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(18.0, 18.0));
-            Spinner::new()
-                .color(Color32::from_rgb(37, 99, 235))
-                .paint_at(ui, spinner);
+            Spinner::new().color(theme::ACCENT).paint_at(ui, spinner);
             ui.painter().text(
                 pos2(rect.left() + 30.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(15.0),
-                TEXT_COLOR,
+                theme::TEXT,
             );
             return;
         }
@@ -396,10 +382,10 @@ impl Body<'_> {
         match self {
             Body::Loading(_) => {}
             Body::Error(text) => {
-                painter.galley(content.min, text.clone(), ERROR_COLOR);
+                painter.galley(content.min, text.clone(), theme::ERROR);
             }
             Body::Arabic(text) => {
-                text.draw(painter, content.right_top(), TEXT_COLOR);
+                text.draw(painter, content.right_top(), theme::TEXT);
             }
         }
     }
@@ -414,16 +400,13 @@ fn button(ui: &egui::Ui, rect: Rect, id: &str, label: &str, enabled: bool) -> bo
         Sense::hover()
     };
     let response = ui.interact(rect, Id::unique(id), sense);
-    let (background, foreground) = if !enabled {
-        (Color32::from_gray(247), Color32::from_gray(170))
-    } else if response.is_pointer_button_down_on() {
-        (Color32::from_gray(205), TEXT_COLOR)
-    } else if response.hovered() {
-        (Color32::from_gray(224), TEXT_COLOR)
+    let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
+    let (background, foreground) = if enabled {
+        (theme::button_color(false, hovered, pressed), theme::TEXT)
     } else {
-        (Color32::from_gray(238), TEXT_COLOR)
+        (theme::SURFACE, theme::DISABLED)
     };
-    ui.painter().rect_filled(rect, 7, background);
+    ui.painter().rect_filled(rect, 8, background);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,

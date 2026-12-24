@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use ocr_translator::{
     background, bubble, capture, clipboard, ocr,
     select::{self, Action, Region, Tasks},
-    settings::{self, Settings},
+    settings::Settings,
+    settings_window,
     translate::{self, Language},
 };
 use rfd::MessageLevel;
@@ -85,7 +86,7 @@ fn run(mode: Mode, lang: String) -> Result<()> {
     match mode {
         Mode::Background => background::run(&lang),
         Mode::Select => select_on_screen(lang, source),
-        Mode::Settings => settings::show_window(),
+        Mode::Settings => settings_window::show(),
         Mode::Image(path) => translate_file(path, &lang, source),
     }
 }
