@@ -2,6 +2,13 @@
 
 The workflow puts the part about a version on its release page.
 
+## 0.2.3
+
+- The translation of a bubble starts by itself when you release the mouse. Move or resize the
+  selection, and it starts again.
+- *Settings > Translation > After selecting an area* can change this to plain text, or to only the
+  toolbar, as before.
+
 ## 0.2.2
 
 - Updates are downloaded over four connections, so one slow connection does not hold them up. This
