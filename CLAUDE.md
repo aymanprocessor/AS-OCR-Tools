@@ -23,18 +23,22 @@ I am an experienced full-stack developer who is new to Rust.
 - Rust, stable toolchain
 - Tesseract, called as a command-line program through `std::process::Command`
 - `xcap` for screen capture (also encodes the PNG)
+- Ollama on localhost with `translategemma:4b`, for offline translation
+- `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
 - `anyhow` for errors
 
 ## Commands
 
 ```
-cargo run                        # OCR a fixed rectangle of the primary monitor
-cargo run -- path/to/image.png   # OCR an image file
+cargo run                        # OCR a fixed rectangle of the primary monitor, translate to Arabic
+cargo run -- path/to/image.png   # same for an image file
+cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
 cargo test                       # all tests (the capture tests need a real screen)
 cargo test <name>                # tests whose name contains <name>
 ```
 
-Setup: `rustup component add rustfmt clippy`, and `tesseract` must be on PATH.
+Setup: `rustup component add rustfmt clippy`, `tesseract` on PATH (each `--lang` needs its
+`.traineddata` file), and `ollama pull translategemma:4b`. The tests do not need Ollama.
 
 ## Pipeline
 
@@ -67,17 +71,30 @@ src/
 - Icons next to text can add stray symbols or make Tesseract drop a line.
   Cropping them out fixed it. On the one image tested, 2x/3x scaling, inverting
   colors, changing language order and `--psm 6` did not.
-- Arabic output can contain invisible direction marks (such as U+200F).
-  Strip them before translation in milestone 3.
-- Use `ara+eng`, not `eng+ara`: with English first, large Arabic words can come out as
-  Latin ("مرحبا" -> "Layo", 9 of 60 test images against 2). Dropped lines are not fixed by it.
+- Output for right-to-left languages can contain invisible direction marks (such as U+200F).
+  Strip them before translation if such a language becomes a source. Today none is.
+- The default is `eng` alone, so Arabic on screen comes out as meaningless Latin letters.
+  If both are ever needed, use `ara+eng`, not `eng+ara`: with English first, large Arabic words
+  can come out as Latin ("مرحبا" -> "Layo", 9 of 60 test images against 2).
+  Neither order brings back dropped lines.
 - Do not add image preprocessing until several real images show the same problem.
+
+## Translation behavior
+
+- The target is always Arabic. The whole text goes in one request, in the exact prompt format
+  from the model's page, including the two blank lines before the text.
+- `join_wrapped_lines()` joins a line with the next when it has no ending punctuation and the next
+  starts lowercase. Accepted limits: a wrap before a capital letter is not joined, and lowercase
+  menu items are. Do not add more rules.
+- By default Ollama silently drops the start of a prompt longer than `num_ctx`. Always send
+  `truncate: false` and `shift: false`. They are missing from the `/api/chat` docs; tested on 0.21.2.
+- Short menu items can get the wrong meaning ("Charge history" became a shipping log).
 
 ## Milestones
 
 - [x] 1. OCR an image file passed as an argument (`extract_text()` in `ocr.rs`)
 - [x] 2. Capture the screen and crop a fixed rectangle, then OCR it
-- [ ] 3. Translate the extracted text
+- [x] 3. Translate the extracted text
 - [ ] 4. Select the area with the mouse on a transparent overlay
 - [ ] 5. Global hotkey, copy to clipboard, result popup
 

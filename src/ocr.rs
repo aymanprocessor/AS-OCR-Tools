@@ -4,9 +4,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 /// Runs Tesseract on the bytes of an image file and returns the text it finds.
-pub fn extract_text(image: &[u8]) -> Result<String> {
+///
+/// `lang` is a Tesseract language code, such as `eng`.
+pub fn extract_text(image: &[u8], lang: &str) -> Result<String> {
     let mut tesseract = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", "ara+eng"])
+        .args(["stdin", "stdout", "-l", lang])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
