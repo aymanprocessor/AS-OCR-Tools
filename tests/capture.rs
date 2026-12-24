@@ -1,6 +1,6 @@
 //! This test needs a real screen.
 
-use ocr_translator::capture::capture_screen;
+use as_ocr_tools::capture::capture_screen;
 use xcap::Monitor;
 
 #[test]

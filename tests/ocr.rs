@@ -1,4 +1,4 @@
-use ocr_translator::ocr::extract_text;
+use as_ocr_tools::ocr::extract_text;
 
 #[test]
 fn reads_text_from_image() {

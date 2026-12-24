@@ -191,7 +191,7 @@ impl About {
             ui.add_space(18.0);
             draw_logo(ui);
             ui.add_space(16.0);
-            let name = RichText::new("OCR Translator").font(theme::bold(28.0));
+            let name = RichText::new("AS OCR Tools").font(theme::bold(28.0));
             ui.label(name.color(theme::TEXT));
             let version = format!("Version {}", Version::current());
             ui.label(RichText::new(version).size(14.5).color(theme::MUTED));
@@ -206,7 +206,7 @@ impl About {
                         translated on this computer.";
             ui.label(RichText::new(text).size(14.5).color(theme::MUTED));
             ui.add_space(20.0);
-            let link = RichText::new("OCR Translator on GitHub").size(14.0);
+            let link = RichText::new("AS OCR Tools on GitHub").size(14.0);
             let link = Label::new(link.color(theme::TEXT).underline()).sense(Sense::click());
             let link = ui.add(link).on_hover_cursor(CursorIcon::PointingHand);
             if link.clicked() {

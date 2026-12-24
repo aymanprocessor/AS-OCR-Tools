@@ -114,6 +114,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "as-ocr-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "eframe",
+ "minisign-verify",
+ "rfd",
+ "serde_json",
+ "tray-icon",
+ "unicode-bidi",
+ "ureq",
+ "windows-sys 0.61.2",
+ "xcap",
+]
+
+[[package]]
 name = "ashpd"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2005,23 +2022,6 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
-]
-
-[[package]]
-name = "ocr-translator"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "eframe",
- "minisign-verify",
- "rfd",
- "serde_json",
- "tray-icon",
- "unicode-bidi",
- "ureq",
- "windows-sys 0.61.2",
- "xcap",
 ]
 
 [[package]]

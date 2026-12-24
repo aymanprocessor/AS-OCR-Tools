@@ -142,7 +142,7 @@ fn verify(program: &[u8], update: &Update, public_key: &str) -> Result<()> {
     }
     // Signed too. Otherwise an old release could be offered as a new one.
     ensure!(
-        signature.trusted_comment() == format!("OCR Translator {}", update.version),
+        signature.trusted_comment() == format!("AS OCR Tools {}", update.version),
         "its signature belongs to another version"
     );
     Ok(())
@@ -225,7 +225,7 @@ fn agent(timeout: Duration) -> Agent {
         .timeout_global(Some(timeout))
         .https_only(!cfg!(test))
         .tls_config(tls)
-        .user_agent("ocr-translator")
+        .user_agent("as-ocr-tools")
         .build()
         .into()
 }
@@ -245,8 +245,8 @@ mod tests {
     const TEST_KEY: &str = "RWR0ZXN0a2V5MaClRgf9tt6ck8pGZ/kuqicd0tX5/s/J/QLAKPGY9ZxL";
     const SIGNATURE: &str = "untrusted comment: test\n\
         RUR0ZXN0a2V5McRtEtMbER8sWUIjqxDERi8FxWtVXbL0+E/8COuqQ4Hym38+n3dzDPNyty6NH6oxOgroX9oQPsW7LjZmntmRgw0=\n\
-        trusted comment: OCR Translator 0.2.0\n\
-        FHY0IMNcvG+C447ZQ/0/O9JT/w6t0vhMbRfiq4ZTeaLVzpf0nS1eymmUdfxIFC1T9ezPelqkZHlKPPy9vgiSBQ==";
+        trusted comment: AS OCR Tools 0.2.0\n\
+        ztzCJgt7Y5Yzy9kDfUWxIKnktQyYfOkdqslheZ9WNP4La0V6dIPm4LLnl6f62JmA1irUgNCWbCbWRF3FUOncDA==";
     const PROGRAM: &[u8] = b"new program";
 
     /// Answers one request with `body`, and says that it has `length` bytes.

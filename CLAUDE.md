@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## OCR Translator
+## AS OCR Tools
 
 Desktop tool: select an area of the screen, extract its text, translate it.
 First module of a larger "OCR Tools" set.
@@ -130,7 +130,7 @@ src/
   stop when "Animation effects" is off in Windows.
 - egui's color picker has a copy button that does nothing here, so `settings_window.rs` draws its own.
 - The settings window saves each change at once, so it has no Save button.
-- The settings are in `%LOCALAPPDATA%\OCR Translator\settings.json`. Each selection is a new process,
+- The settings are in `%LOCALAPPDATA%\AS OCR Tools\settings.json`. Each selection is a new process,
   so it reads them again. A wrong or missing value becomes the default and is not an error.
 - "Launch at startup" is only in the registry (`HKCU\...\Run`), not in that file. It holds the path of
   the program, so it must be turned on again after the program moves. Task Manager can block it
@@ -139,10 +139,10 @@ src/
   the newest GitHub release: `version`, `url` and `signature`. The background process asks 5 seconds
   after its start and then every hour, and the settings window asks when it opens. Errors show only
   when the user pressed the button. Nothing is downloaded before that either.
-- The signature covers the program and, as its trusted comment, `OCR Translator <version>`, so an old
+- The signature covers the program and, as its trusted comment, `AS OCR Tools <version>`, so an old
   release cannot be offered as a new one. Nothing unchecked is written to the disk.
 - There is no installer. Windows lets a running program be renamed, so the old file becomes
-  `ocr-translator.old.exe` and the new one takes its place. The background process sees that its file
+  `as-ocr-tools.old.exe` and the new one takes its place. The background process sees that its file
   has another time and starts again. It must first release the hotkey and the lock.
 - `PUBLIC_KEY` in `update.rs` is empty until the first release. Without it no update is accepted.
 - `--lang` wins over the source language in the settings.

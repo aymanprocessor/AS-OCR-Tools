@@ -71,7 +71,7 @@ pub fn show(page: Page) -> Result<()> {
     // Without any font there is nothing to choose or to preview.
     let font = settings.load_font()?;
     eframe::run_native(
-        "OCR Translator settings",
+        "AS OCR Tools settings",
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx, &settings, Some(font));

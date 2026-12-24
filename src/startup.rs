@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const NAME: &str = "OCR Translator";
+const NAME: &str = "AS OCR Tools";
 
 pub fn is_enabled() -> bool {
     command().is_ok_and(|command| read(RUN, NAME) == Some(command))
@@ -100,7 +100,7 @@ mod tests {
     /// Uses its own key, so that the test never changes what starts with Windows.
     #[test]
     fn written_value_comes_back_until_it_is_deleted() {
-        let key = format!(r"Software\OCR Translator test {}", std::process::id());
+        let key = format!(r"Software\AS OCR Tools test {}", std::process::id());
         let command = r#""C:\أدوات\ocr translator.exe""#;
         assert_eq!(read(&key, NAME), None);
         delete(&key, NAME).unwrap();

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use ocr_translator::{
+use as_ocr_tools::{
     background, bubble, capture, clipboard, ocr,
     select::{self, Action, CorrectBubble, Region, Tasks},
     settings::Settings,
@@ -69,7 +69,7 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Mode, Op
                     .any(|name| arg == *name))
         {
             bail!(
-                "usage: ocr-translator [--lang <code>] [--select | --settings | --about | <image>]"
+                "usage: as-ocr-tools [--lang <code>] [--select | --settings | --about | <image>]"
             );
         } else if arg == "--select" {
             mode = Mode::Select;
@@ -116,7 +116,7 @@ fn attach_to_terminal() {
 fn show_message(level: MessageLevel, text: &str) {
     rfd::MessageDialog::new()
         .set_level(level)
-        .set_title("OCR Translator")
+        .set_title("AS OCR Tools")
         .set_description(text)
         .show();
 }

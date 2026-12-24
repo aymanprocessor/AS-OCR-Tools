@@ -231,7 +231,7 @@ pub fn installed_interface_fonts() -> Vec<InterfaceFont> {
 
 fn path() -> Result<PathBuf> {
     let folder = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(folder).join(r"OCR Translator\settings.json"))
+    Ok(PathBuf::from(folder).join(r"AS OCR Tools\settings.json"))
 }
 
 /// Replaces the file in one step, so that another process never reads half of it.

@@ -122,13 +122,13 @@ fn look_for_updates() -> Receiver<Update> {
 fn use_hotkey(hotkey: Hotkey, tray: &TrayIcon, show_error: fn(&str)) -> Result<()> {
     hotkey::unregister();
     let tooltip = match hotkey.register() {
-        Ok(()) => format!("OCR Translator ({hotkey})"),
+        Ok(()) => format!("AS OCR Tools ({hotkey})"),
         Err(error) => {
             let message =
                 format!("{error:#}.\n\nChoose another shortcut in Settings, from the tray icon.");
             // In its own thread, so that the tray icon works while the message is open.
             thread::spawn(move || show_error(&message));
-            format!("OCR Translator ({hotkey} does not work)")
+            format!("AS OCR Tools ({hotkey} does not work)")
         }
     };
     tray.set_tooltip(Some(tooltip))
@@ -139,7 +139,7 @@ fn use_hotkey(hotkey: Hotkey, tray: &TrayIcon, show_error: fn(&str)) -> Result<(
 /// process ends, even after a crash.
 fn lock_single_instance() -> Result<File> {
     let folder = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
-    let folder = PathBuf::from(folder).join("OCR Translator");
+    let folder = PathBuf::from(folder).join("AS OCR Tools");
     let path = folder.join("background.lock");
     let file = std::fs::create_dir_all(&folder)
         .and_then(|()| File::create(&path))
@@ -147,7 +147,7 @@ fn lock_single_instance() -> Result<File> {
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => bail!(
-            "OCR Translator is already running. Press {} to select an area.",
+            "AS OCR Tools is already running. Press {} to select an area.",
             Settings::load().hotkey
         ),
         Err(TryLockError::Error(error)) => {
