@@ -1,7 +1,11 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use ocr_translator::{capture, ocr, select, translate};
+use ocr_translator::{
+    capture, ocr,
+    select::{self, Action},
+    translate,
+};
 
 fn main() -> Result<()> {
     let mut lang = "eng".to_string();
@@ -21,19 +25,27 @@ fn main() -> Result<()> {
     }
     let source = translate::source_language(&lang)?;
 
-    let image = match image_path {
+    let (action, image) = match image_path {
         Some(path) => {
-            std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?
+            let image = std::fs::read(&path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            (Action::Translate, image)
         }
         None => {
             let screen = capture::capture_screen()?;
-            let Some(region) = select::select_region(&screen)? else {
+            let Some((action, region)) = select::select_region(&screen)? else {
                 eprintln!("selection cancelled");
                 return Ok(());
             };
-            capture::crop_to_png(&screen, region.x, region.y, region.width, region.height)?
+            let image =
+                capture::crop_to_png(&screen, region.x, region.y, region.width, region.height)?;
+            (action, image)
         }
     };
+
+    if action == Action::SavePng {
+        return save_png(&image);
+    }
 
     let text = ocr::extract_text(&image, &lang)?;
     if text.is_empty() {
@@ -41,8 +53,32 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if action == Action::CopyText {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(&text))
+            .context("could not copy the text to the clipboard")?;
+        eprintln!("text copied");
+        return Ok(());
+    }
+
     // Printed first, so the text is not lost when the translation fails.
     println!("{text}\n\n---\n");
     println!("{}", translate::translate(&text, source)?);
+    Ok(())
+}
+
+/// Asks where to save the image and writes it there.
+fn save_png(image: &[u8]) -> Result<()> {
+    let path = rfd::FileDialog::new()
+        .set_title("Save PNG")
+        .add_filter("PNG image", &["png"])
+        .set_file_name("capture.png")
+        .save_file();
+    let Some(path) = path else {
+        eprintln!("not saved");
+        return Ok(());
+    };
+    std::fs::write(&path, image).with_context(|| format!("could not write {}", path.display()))?;
+    eprintln!("saved {}", path.display());
     Ok(())
 }

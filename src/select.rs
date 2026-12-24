@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use anyhow::{Result, anyhow};
 use eframe::egui::{
-    self, Color32, ColorImage, CursorIcon, Key, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
-    TextureId, TextureOptions, Vec2, ViewportBuilder, ViewportCommand, pos2, vec2,
+    self, Align2, Color32, ColorImage, CursorIcon, Event, FontData, FontDefinitions, FontFamily,
+    FontId, Id, Key, Painter, Pos2, Rect, Sense, Shadow, Shape, Stroke, TextureHandle, TextureId,
+    TextureOptions, Vec2, ViewportBuilder, ViewportCommand, pos2, vec2,
 };
 use xcap::image::RgbaImage;
 
@@ -12,6 +15,34 @@ const MIN_SIDE: u32 = 10;
 const HANDLE_RADIUS: f32 = 4.5;
 /// Larger than the drawn handle, so that it is easy to grab.
 const HANDLE_REACH: f32 = 10.0;
+/// Space between the toolbar and the selection, and between the toolbar and the screen edge.
+const TOOLBAR_GAP: f32 = 8.0;
+const TOOLBAR_PADDING: f32 = 6.0;
+const BUTTON_SIZE: f32 = 36.0;
+const BUTTON_GAP: f32 = 4.0;
+/// Width that the separator adds before the last button.
+const SEPARATOR_WIDTH: f32 = 9.0;
+const ICON_SIZE: f32 = 20.0;
+
+/// The "regular" Phosphor icons, <https://phosphoricons.com>, MIT license.
+const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
+const ICON_FAMILY: &str = "icons";
+
+/// The toolbar buttons: icon, tooltip and action. `None` cancels.
+const BUTTONS: [(&str, &str, Option<Action>); 4] = [
+    ("\u{e4a2}", "Translate (Enter)", Some(Action::Translate)),
+    ("\u{e1ca}", "Copy text (Ctrl+C)", Some(Action::CopyText)),
+    ("\u{e248}", "Save (Ctrl+S)", Some(Action::SavePng)),
+    ("\u{e4f6}", "Cancel (Esc)", None),
+];
+
+/// What the user wants to do with the selected area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Translate,
+    CopyText,
+    SavePng,
+}
 
 /// A rectangle in image pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,10 +54,10 @@ pub struct Region {
 }
 
 /// Shows `image`, a capture of the primary monitor, on that monitor and lets the user
-/// select a rectangle on it.
+/// select a rectangle on it and choose an action from a toolbar.
 ///
-/// Enter confirms the selection. Returns `None` when the user cancels with Esc or a right click.
-pub fn select_region(image: &RgbaImage) -> Result<Option<Region>> {
+/// Returns `None` when the user cancels.
+pub fn select_region(image: &RgbaImage) -> Result<Option<(Action, Region)>> {
     let options = eframe::NativeOptions {
         // Fullscreen uses the monitor that holds the window. The primary one starts at (0, 0).
         viewport: ViewportBuilder::default()
@@ -44,6 +75,9 @@ pub fn select_region(image: &RgbaImage) -> Result<Option<Region>> {
             let ctx = &creation.egui_ctx;
             // Ctrl+plus would enlarge the image, so it would no longer match the screen.
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            // The tooltips match the white toolbar whatever the Windows theme is.
+            ctx.set_theme(egui::Theme::Light);
+            ctx.set_fonts(fonts());
             Ok(Box::new(Selector {
                 image,
                 texture: None,
@@ -64,7 +98,7 @@ struct Selector<'a> {
     texture: Option<TextureHandle>,
     region: Option<Region>,
     drag: Option<Drag>,
-    outcome: &'a mut Option<Region>,
+    outcome: &'a mut Option<(Action, Region)>,
 }
 
 /// What the left button is doing since it was pressed at `start`, in image pixels.
@@ -114,16 +148,16 @@ impl eframe::App for Selector<'_> {
 
         // The right button cancels on release, not on press: otherwise the release reaches the
         // program behind the closed window and opens its context menu.
-        let (cancel, confirm) = ctx.input(|input| {
-            (
-                input.key_pressed(Key::Escape) || input.pointer.secondary_released(),
-                input.key_pressed(Key::Enter),
-            )
-        });
-        if cancel {
+        if ctx.input(|input| input.key_pressed(Key::Escape) || input.pointer.secondary_released()) {
             close(&ctx);
-        } else if confirm && self.drag.is_none() && self.region.is_some() {
-            *self.outcome = self.region;
+            return;
+        }
+        let (Some(region), Some(toolbar)) = (self.region, self.toolbar(screen)) else {
+            return;
+        };
+        let clicked = draw_toolbar(ui, toolbar);
+        if let Some(choice) = clicked.or_else(|| shortcut(&ctx).map(Some)) {
+            *self.outcome = choice.map(|action| (action, region));
             close(&ctx);
         }
     }
@@ -142,9 +176,9 @@ impl Selector<'_> {
         });
         let Some(position) = position else { return };
 
-        if pressed {
-            // The mouse can move between the press and this frame.
-            let origin = press_origin.unwrap_or(position);
+        // The mouse can move between the press and this frame.
+        let origin = press_origin.unwrap_or(position);
+        if pressed && !self.is_on_toolbar(origin, screen) {
             self.drag = Some(Drag {
                 start: to_image_pixel(origin, screen.size(), self.image.dimensions()),
                 original: self.region,
@@ -159,11 +193,24 @@ impl Selector<'_> {
             self.drag = None;
         }
 
-        let kind = match &self.drag {
-            Some(drag) => drag.kind,
-            None => self.drag_kind_at(position, screen),
+        let icon = match &self.drag {
+            Some(drag) => cursor_icon(drag.kind),
+            None if self.is_on_toolbar(position, screen) => CursorIcon::Default,
+            None => cursor_icon(self.drag_kind_at(position, screen)),
         };
-        ctx.set_cursor_icon(cursor_icon(kind));
+        ctx.set_cursor_icon(icon);
+    }
+
+    /// Where the toolbar is. It is hidden without a selection and during a drag.
+    fn toolbar(&self, screen: Rect) -> Option<Rect> {
+        let region = self.region.filter(|_| self.drag.is_none())?;
+        let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
+        Some(toolbar_rect(selection, screen))
+    }
+
+    fn is_on_toolbar(&self, position: Pos2, screen: Rect) -> bool {
+        self.toolbar(screen)
+            .is_some_and(|toolbar| toolbar.contains(position))
     }
 
     /// What a drag that starts at `position` does.
@@ -247,6 +294,131 @@ impl Handle {
     fn position(self, selection: Rect) -> Pos2 {
         selection.center() + vec2(self.x as f32, self.y as f32) * selection.size() / 2.0
     }
+}
+
+/// The default fonts, for the tooltips, and the icons.
+fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        ICON_FAMILY.to_owned(),
+        Arc::new(FontData::from_static(ICONS)),
+    );
+    fonts.families.insert(
+        FontFamily::Name(ICON_FAMILY.into()),
+        vec![ICON_FAMILY.to_owned()],
+    );
+    fonts
+}
+
+/// The action whose keys were pressed. Esc is handled apart, because it also works without a
+/// selection.
+fn shortcut(ctx: &egui::Context) -> Option<Action> {
+    ctx.input(|input| {
+        if input.key_pressed(Key::Enter) {
+            Some(Action::Translate)
+        // egui reports Ctrl+C as this event instead of as a key.
+        } else if input.events.contains(&Event::Copy) {
+            Some(Action::CopyText)
+        } else if input.modifiers.command && input.key_pressed(Key::S) {
+            Some(Action::SavePng)
+        } else {
+            None
+        }
+    })
+}
+
+/// Draws the toolbar and returns the choice of the clicked button, if any.
+fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Option<Action>> {
+    let painter = ui.painter();
+    let shadow = Shadow {
+        offset: [0, 3],
+        blur: 16,
+        spread: 0,
+        color: Color32::from_black_alpha(90),
+    };
+    painter.add(shadow.as_shape(toolbar, 10));
+    painter.rect_filled(toolbar, 10, Color32::WHITE);
+
+    let mut clicked = None;
+    let mut left = toolbar.left() + TOOLBAR_PADDING;
+    for (icon, tooltip, choice) in BUTTONS {
+        if choice.is_none() {
+            let x = left + (SEPARATOR_WIDTH - BUTTON_GAP) / 2.0;
+            let y = toolbar.shrink(TOOLBAR_PADDING + 6.0).y_range();
+            painter.vline(x, y, Stroke::new(1.0, Color32::from_gray(210)));
+            left += SEPARATOR_WIDTH;
+        }
+        let top = toolbar.top() + TOOLBAR_PADDING;
+        let rect = Rect::from_min_size(pos2(left, top), Vec2::splat(BUTTON_SIZE));
+        left += BUTTON_SIZE + BUTTON_GAP;
+
+        // Not focusable: otherwise Tab and then Enter would press a button and also translate.
+        let button = ui
+            .interact(rect, Id::unique(tooltip), Sense::CLICK)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let (background, foreground) = button_colors(
+            choice == Some(Action::Translate),
+            button.hovered(),
+            button.is_pointer_button_down_on(),
+        );
+        painter.rect_filled(rect, 7, background);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::new(ICON_SIZE, FontFamily::Name(ICON_FAMILY.into())),
+            foreground,
+        );
+        if button.on_hover_text(tooltip).clicked() {
+            clicked = Some(choice);
+        }
+    }
+    clicked
+}
+
+/// Background and icon color of a button. The main one is blue.
+fn button_colors(main: bool, hovered: bool, pressed: bool) -> (Color32, Color32) {
+    let background = match (main, hovered, pressed) {
+        (true, _, true) => Color32::from_rgb(29, 78, 216),
+        (true, true, _) => Color32::from_rgb(59, 130, 246),
+        (true, ..) => Color32::from_rgb(37, 99, 235),
+        (false, _, true) => Color32::from_gray(205),
+        (false, true, _) => Color32::from_gray(228),
+        (false, ..) => Color32::WHITE,
+    };
+    let foreground = if main {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(60)
+    };
+    (background, foreground)
+}
+
+/// Places the toolbar below the selection, above it if there is no room, or else inside it.
+/// Its right side lines up with the selection, unless that would leave the screen.
+fn toolbar_rect(selection: Rect, screen: Rect) -> Rect {
+    let buttons = BUTTONS.len() as f32;
+    let size = vec2(
+        2.0 * TOOLBAR_PADDING
+            + buttons * BUTTON_SIZE
+            + (buttons - 1.0) * BUTTON_GAP
+            + SEPARATOR_WIDTH,
+        2.0 * TOOLBAR_PADDING + BUTTON_SIZE,
+    );
+    let below = selection.bottom() + TOOLBAR_GAP;
+    let above = selection.top() - TOOLBAR_GAP - size.y;
+    let top = if below + size.y <= screen.bottom() {
+        below
+    } else if above >= screen.top() {
+        above
+    } else {
+        selection.bottom() - TOOLBAR_GAP - size.y
+    };
+    // `max` last, so that the left side stays visible on a very narrow screen.
+    let left = (selection.right() - size.x)
+        .min(screen.right() - TOOLBAR_GAP - size.x)
+        .max(screen.left() + TOOLBAR_GAP);
+    Rect::from_min_size(pos2(left, top), size)
 }
 
 fn load_texture(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
@@ -493,5 +665,38 @@ mod tests {
             resize(REGION, bottom_right, (9000, 9000), IMAGE),
             region(100, 200, 2460, 1240)
         );
+    }
+    const SCREEN: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(2048.0, 1152.0));
+
+    fn toolbar_for(left: f32, top: f32, right: f32, bottom: f32) -> Rect {
+        let selection = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+        let toolbar = toolbar_rect(selection, SCREEN);
+        assert!(SCREEN.contains_rect(toolbar), "{toolbar:?}");
+        toolbar
+    }
+
+    #[test]
+    fn toolbar_is_below_the_selection() {
+        let toolbar = toolbar_for(500.0, 300.0, 900.0, 600.0);
+        assert_eq!(toolbar.right_top(), pos2(900.0, 608.0));
+    }
+
+    #[test]
+    fn toolbar_is_above_when_there_is_no_room_below() {
+        let toolbar = toolbar_for(500.0, 300.0, 900.0, 1120.0);
+        assert_eq!(toolbar.right_bottom(), pos2(900.0, 292.0));
+    }
+
+    #[test]
+    fn toolbar_is_inside_a_selection_as_tall_as_the_screen() {
+        let toolbar = toolbar_for(0.0, 0.0, 2048.0, 1152.0);
+        assert_eq!(toolbar.right_bottom(), pos2(2040.0, 1144.0));
+        toolbar_for(500.0, 20.0, 900.0, 1140.0);
+    }
+
+    #[test]
+    fn toolbar_stays_on_screen_next_to_the_sides() {
+        assert_eq!(toolbar_for(0.0, 300.0, 20.0, 320.0).left(), 8.0);
+        assert_eq!(toolbar_for(2000.0, 300.0, 2048.0, 320.0).right(), 2040.0);
     }
 }

@@ -24,6 +24,10 @@ I am an experienced full-stack developer who is new to Rust.
 - Tesseract, called as a command-line program through `std::process::Command`
 - `xcap` for screen capture (also encodes the PNG)
 - `eframe` (`glow` renderer) for windows
+- Phosphor icons (MIT), from the font in `assets/`
+- `arboard` for the clipboard: the text exists only after the window has closed, when egui's own
+  clipboard is gone
+- `rfd` for the save dialog
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
 - `anyhow` for errors
@@ -31,8 +35,8 @@ I am an experienced full-stack developer who is new to Rust.
 ## Commands
 
 ```
-cargo run                        # select an area with the mouse, OCR it, translate to Arabic
-cargo run -- path/to/image.png   # same for an image file, no window
+cargo run                        # select an area, then translate, copy or save it from the toolbar
+cargo run -- path/to/image.png   # OCR and translate an image file, no window
 cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
 cargo test                       # all tests (tests/capture.rs needs a real screen)
 cargo test <name>                # tests whose name contains <name>
@@ -58,7 +62,7 @@ src/
   lib.rs         declares the modules
   ocr.rs         image -> text
   capture.rs     screen -> image, image + rectangle -> PNG (milestone 2)
-  select.rs      image -> rectangle, chosen with the mouse (milestone 4)
+  select.rs      image -> rectangle and action, chosen with the mouse (milestone 4)
   translate.rs   text -> translation (milestone 3)
 ```
 
@@ -115,7 +119,7 @@ For milestone 5:
 - [x] 1. OCR an image file passed as an argument (`extract_text()` in `ocr.rs`)
 - [x] 2. Capture the screen and crop a fixed rectangle, then OCR it
 - [x] 3. Translate the extracted text
-- [ ] 4. Select the area with the mouse on a dimmed capture of the primary monitor (not a transparent
+- [x] 4. Select the area with the mouse on a dimmed capture of the primary monitor (not a transparent
       window). Part A: selection that can be moved and resized. Part B: toolbar with Translate,
       Copy text, Save PNG and Cancel
 - [ ] 5. Global hotkey, copy to clipboard, result popup
