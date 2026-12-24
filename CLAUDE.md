@@ -67,6 +67,8 @@ src/
   colors, changing language order and `--psm 6` did not.
 - Arabic output can contain invisible direction marks (such as U+200F).
   Strip them before translation in milestone 3.
+- Use `ara+eng`, not `eng+ara`: with English first, large Arabic words can come out as
+  Latin ("مرحبا" -> "Layo", 9 of 60 test images against 2). Dropped lines are not fixed by it.
 - Do not add image preprocessing until several real images show the same problem.
 
 ## Milestones

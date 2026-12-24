@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 pub fn extract_text(image: &Path) -> Result<String> {
     let output = Command::new("tesseract")
         .arg(image)
-        .args(["stdout", "-l", "eng+ara"])
+        .args(["stdout", "-l", "ara+eng"])
         .output()
         .context("could not run tesseract; is it installed and on PATH?")?;
 
