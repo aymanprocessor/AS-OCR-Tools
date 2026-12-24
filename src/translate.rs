@@ -7,6 +7,7 @@ use ureq::Agent;
 
 const OLLAMA_CHAT_URL: &str = "http://127.0.0.1:11434/api/chat";
 const MODEL: &str = "translategemma:4b";
+const CONTEXT_LENGTH: u32 = 4096;
 /// Long, because the first request also loads the model into memory.
 const TIMEOUT: Duration = Duration::from_secs(120);
 const TOO_LONG: &str = "the text is too long to translate; select a smaller area";
@@ -31,6 +32,26 @@ pub fn source_language(tesseract_code: &str) -> Result<Language> {
     Ok(Language { name, code })
 }
 
+/// Loads the model into memory, so that the first translation does not wait for it.
+pub fn preload() -> Result<()> {
+    preload_at(OLLAMA_CHAT_URL)
+}
+
+fn preload_at(url: &str) -> Result<()> {
+    // Without messages Ollama only loads the model. Another context length in the translation
+    // would load it again.
+    let request = json!({
+        "model": MODEL,
+        "messages": [],
+        "options": { "num_ctx": CONTEXT_LENGTH },
+    });
+    agent(TIMEOUT)
+        .post(url)
+        .send_json(&request)
+        .map_err(|error| explain(error, TIMEOUT))?;
+    Ok(())
+}
+
 /// Translates `text` into Arabic with a local Ollama model.
 pub fn translate(text: &str, source: Language) -> Result<String> {
     translate_at(OLLAMA_CHAT_URL, TIMEOUT, text, source)
@@ -49,16 +70,10 @@ fn translate_at(url: &str, timeout: Duration, text: &str, source: Language) -> R
         // These two make it report the problem instead.
         "truncate": false,
         "shift": false,
-        "options": { "temperature": 0, "num_ctx": 4096 },
+        "options": { "temperature": 0, "num_ctx": CONTEXT_LENGTH },
     });
 
-    let agent: Agent = Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .proxy(None) // the text must not leave this computer
-        .build()
-        .into();
-    let mut response = agent
+    let mut response = agent(timeout)
         .post(url)
         .send_json(&request)
         .map_err(|error| explain(error, timeout))?;
@@ -86,6 +101,15 @@ fn translate_at(url: &str, timeout: Duration, text: &str, source: Language) -> R
         .as_str()
         .context("Ollama answered without a translation")?;
     Ok(translation.trim().to_string())
+}
+
+fn agent(timeout: Duration) -> Agent {
+    Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .proxy(None) // the text must not leave this computer
+        .build()
+        .into()
 }
 
 fn explain(error: ureq::Error, timeout: Duration) -> anyhow::Error {
@@ -247,6 +271,24 @@ mod tests {
         assert_eq!(request["stream"], false);
         assert_eq!(request["truncate"], false);
         assert_eq!(request["shift"], false);
+    }
+
+    #[test]
+    fn preload_uses_the_context_length_of_the_translation() {
+        let (url, server) = fake_ollama(200, json!({ "done_reason": "load" }));
+        preload_at(&url).unwrap();
+        let preload = server.join().unwrap();
+
+        let (url, server) = fake_ollama(200, json!({ "message": { "content": "مرحبا" } }));
+        translate_at(&url, TIMEOUT, "Hello", ENGLISH).unwrap();
+        let translation = server.join().unwrap();
+
+        assert_eq!(preload["messages"], json!([]));
+        assert_eq!(preload["model"], translation["model"]);
+        assert_eq!(
+            preload["options"]["num_ctx"],
+            translation["options"]["num_ctx"]
+        );
     }
 
     #[test]

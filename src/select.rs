@@ -8,6 +8,9 @@ use eframe::egui::{
 };
 use xcap::image::RgbaImage;
 
+use crate::arabic;
+use crate::popup::Popup;
+
 /// Shortest side of a selection, in image pixels.
 const MIN_SIDE: u32 = 10;
 
@@ -28,18 +31,34 @@ const ICON_SIZE: f32 = 20.0;
 const ICONS: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 const ICON_FAMILY: &str = "icons";
 
-/// The toolbar buttons: icon, tooltip and action. `None` cancels.
-const BUTTONS: [(&str, &str, Option<Action>); 4] = [
-    ("\u{e4a2}", "Translate (Enter)", Some(Action::Translate)),
-    ("\u{e1ca}", "Copy text (Ctrl+C)", Some(Action::CopyText)),
-    ("\u{e248}", "Save (Ctrl+S)", Some(Action::SavePng)),
-    ("\u{e4f6}", "Cancel (Esc)", None),
+/// The toolbar buttons: icon, tooltip and what they do.
+const BUTTONS: [(&str, &str, Command); 4] = [
+    ("\u{e4a2}", "Translate (Enter)", Command::Translate),
+    (
+        "\u{e1ca}",
+        "Copy text (Ctrl+C)",
+        Command::Finish(Action::CopyText),
+    ),
+    (
+        "\u{e248}",
+        "Save (Ctrl+S)",
+        Command::Finish(Action::SavePng),
+    ),
+    ("\u{e4f6}", "Cancel (Esc)", Command::Cancel),
 ];
 
-/// What the user wants to do with the selected area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Command {
+    /// Shows the translation on the selection. The window stays open.
+    Translate,
+    /// Closes the window and returns the action.
+    Finish(Action),
+    Cancel,
+}
+
+/// What to do with the selected area once the window has closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Translate,
     CopyText,
     SavePng,
 }
@@ -53,11 +72,19 @@ pub struct Region {
     pub height: u32,
 }
 
+type Translate = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+/// The work behind Translate. It runs in a background thread.
+pub struct Tasks {
+    pub read_text: Box<dyn Fn(Region) -> Result<String> + Send + Sync>,
+    pub translate: Translate,
+}
+
 /// Shows `image`, a capture of the primary monitor, on that monitor and lets the user
-/// select a rectangle on it and choose an action from a toolbar.
+/// select a rectangle on it, translate it there, or choose an action from a toolbar.
 ///
-/// Returns `None` when the user cancels.
-pub fn select_region(image: &RgbaImage) -> Result<Option<(Action, Region)>> {
+/// Returns `None` when the user closes the window without an action.
+pub fn select_region(image: &RgbaImage, tasks: Tasks) -> Result<Option<(Action, Region)>> {
     let options = eframe::NativeOptions {
         // Fullscreen uses the monitor that holds the window. The primary one starts at (0, 0).
         viewport: ViewportBuilder::default()
@@ -68,6 +95,7 @@ pub fn select_region(image: &RgbaImage) -> Result<Option<(Action, Region)>> {
         ..Default::default()
     };
     let mut outcome = None;
+    let arabic_font = arabic::load_font();
     eframe::run_native(
         "Select an area",
         options,
@@ -77,12 +105,21 @@ pub fn select_region(image: &RgbaImage) -> Result<Option<(Action, Region)>> {
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
             // The tooltips match the white toolbar whatever the Windows theme is.
             ctx.set_theme(egui::Theme::Light);
-            ctx.set_fonts(fonts());
+            // Without the font only Translate fails.
+            let (font, font_error) = match arabic_font {
+                Ok(font) => (Some(font), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            ctx.set_fonts(fonts(font));
             Ok(Box::new(Selector {
                 image,
+                tasks: Arc::new(tasks),
+                font_error,
                 texture: None,
                 region: None,
                 drag: None,
+                popup: None,
+                card: None,
                 outcome: &mut outcome,
             }))
         }),
@@ -93,11 +130,17 @@ pub fn select_region(image: &RgbaImage) -> Result<Option<(Action, Region)>> {
 
 struct Selector<'a> {
     image: &'a RgbaImage,
+    tasks: Arc<Tasks>,
+    /// Why Arabic cannot be shown, if so.
+    font_error: Option<String>,
     /// Loaded in the first frame: before it, egui does not know the largest size that the GPU
     /// accepts and refuses images wider than 2048 pixels.
     texture: Option<TextureHandle>,
     region: Option<Region>,
     drag: Option<Drag>,
+    popup: Option<Popup>,
+    /// Where the popup was drawn in the last frame.
+    card: Option<Rect>,
     outcome: &'a mut Option<(Action, Region)>,
 }
 
@@ -155,15 +198,53 @@ impl eframe::App for Selector<'_> {
         let (Some(region), Some(toolbar)) = (self.region, self.toolbar(screen)) else {
             return;
         };
-        let clicked = draw_toolbar(ui, toolbar);
-        if let Some(choice) = clicked.or_else(|| shortcut(&ctx).map(Some)) {
-            *self.outcome = choice.map(|action| (action, region));
-            close(&ctx);
+        match draw_toolbar(ui, toolbar).or_else(|| shortcut(&ctx)) {
+            Some(Command::Translate) => self.translate(&ctx, region),
+            Some(Command::Finish(action)) => {
+                *self.outcome = Some((action, region));
+                close(&ctx);
+            }
+            Some(Command::Cancel) => close(&ctx),
+            None => {}
+        }
+        if let Some(popup) = &mut self.popup {
+            let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
+            let (card, close_clicked) = popup.show(ui, selection, toolbar, screen);
+            self.card = Some(card);
+            if close_clicked {
+                close(&ctx);
+            }
         }
     }
 }
 
 impl Selector<'_> {
+    /// Starts a translation, unless the card already shows this selection.
+    fn translate(&mut self, ctx: &egui::Context, region: Region) {
+        if self.popup.as_ref().is_some_and(|popup| !popup.has_failed()) {
+            return;
+        }
+        let (tasks, font_error) = (self.tasks.clone(), self.font_error.clone());
+        let translate_tasks = tasks.clone();
+        self.popup = Some(Popup::start(
+            ctx,
+            move || match font_error {
+                Some(error) => Err(anyhow!(error)),
+                None => (tasks.read_text)(region),
+            },
+            move |text| (translate_tasks.translate)(text),
+        ));
+    }
+
+    /// Changes the selection. The translation of the old one, even if it is still on its way,
+    /// goes away.
+    fn set_region(&mut self, region: Option<Region>) {
+        if region != self.region {
+            self.region = region;
+            self.popup = None;
+        }
+    }
+
     fn handle_mouse(&mut self, ctx: &egui::Context, screen: Rect) {
         let (position, press_origin, pressed, released) = ctx.input(|input| {
             let pointer = &input.pointer;
@@ -178,7 +259,7 @@ impl Selector<'_> {
 
         // The mouse can move between the press and this frame.
         let origin = press_origin.unwrap_or(position);
-        if pressed && !self.is_on_toolbar(origin, screen) {
+        if pressed && !self.is_on_controls(origin, screen) {
             self.drag = Some(Drag {
                 start: to_image_pixel(origin, screen.size(), self.image.dimensions()),
                 original: self.region,
@@ -187,7 +268,7 @@ impl Selector<'_> {
         }
         if let Some(drag) = &self.drag {
             let end = to_image_pixel(position, screen.size(), self.image.dimensions());
-            self.region = drag.apply(end, self.image.dimensions());
+            self.set_region(drag.apply(end, self.image.dimensions()));
         }
         if released {
             self.drag = None;
@@ -195,7 +276,7 @@ impl Selector<'_> {
 
         let icon = match &self.drag {
             Some(drag) => cursor_icon(drag.kind),
-            None if self.is_on_toolbar(position, screen) => CursorIcon::Default,
+            None if self.is_on_controls(position, screen) => CursorIcon::Default,
             None => cursor_icon(self.drag_kind_at(position, screen)),
         };
         ctx.set_cursor_icon(icon);
@@ -208,9 +289,13 @@ impl Selector<'_> {
         Some(toolbar_rect(selection, screen))
     }
 
-    fn is_on_toolbar(&self, position: Pos2, screen: Rect) -> bool {
-        self.toolbar(screen)
-            .is_some_and(|toolbar| toolbar.contains(position))
+    /// Whether `position` is on the toolbar or on the card.
+    fn is_on_controls(&self, position: Pos2, screen: Rect) -> bool {
+        let card = self.card.filter(|_| self.popup.is_some());
+        [self.toolbar(screen), card]
+            .into_iter()
+            .flatten()
+            .any(|rect| rect.contains(position))
     }
 
     /// What a drag that starts at `position` does.
@@ -296,8 +381,8 @@ impl Handle {
     }
 }
 
-/// The default fonts, for the tooltips, and the icons.
-fn fonts() -> FontDefinitions {
+/// The default fonts, the icons and the Arabic font.
+fn fonts(arabic_font: Option<Vec<u8>>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         ICON_FAMILY.to_owned(),
@@ -307,28 +392,38 @@ fn fonts() -> FontDefinitions {
         FontFamily::Name(ICON_FAMILY.into()),
         vec![ICON_FAMILY.to_owned()],
     );
+    if let Some(font) = arabic_font {
+        let name = arabic::FONT_FAMILY;
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_owned(font)));
+        // The default fonts follow, for symbols that the Arabic font does not have.
+        let mut family = vec![name.to_owned()];
+        family.extend(fonts.families[&FontFamily::Proportional].clone());
+        fonts.families.insert(FontFamily::Name(name.into()), family);
+    }
     fonts
 }
 
-/// The action whose keys were pressed. Esc is handled apart, because it also works without a
+/// The command whose keys were pressed. Esc is handled apart, because it also works without a
 /// selection.
-fn shortcut(ctx: &egui::Context) -> Option<Action> {
+fn shortcut(ctx: &egui::Context) -> Option<Command> {
     ctx.input(|input| {
         if input.key_pressed(Key::Enter) {
-            Some(Action::Translate)
+            Some(Command::Translate)
         // egui reports Ctrl+C as this event instead of as a key.
         } else if input.events.contains(&Event::Copy) {
-            Some(Action::CopyText)
+            Some(Command::Finish(Action::CopyText))
         } else if input.modifiers.command && input.key_pressed(Key::S) {
-            Some(Action::SavePng)
+            Some(Command::Finish(Action::SavePng))
         } else {
             None
         }
     })
 }
 
-/// Draws the toolbar and returns the choice of the clicked button, if any.
-fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Option<Action>> {
+/// Draws the toolbar and returns the command of the clicked button, if any.
+fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Command> {
     let painter = ui.painter();
     let shadow = Shadow {
         offset: [0, 3],
@@ -341,8 +436,8 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Option<Action>> {
 
     let mut clicked = None;
     let mut left = toolbar.left() + TOOLBAR_PADDING;
-    for (icon, tooltip, choice) in BUTTONS {
-        if choice.is_none() {
+    for (icon, tooltip, command) in BUTTONS {
+        if command == Command::Cancel {
             let x = left + (SEPARATOR_WIDTH - BUTTON_GAP) / 2.0;
             let y = toolbar.shrink(TOOLBAR_PADDING + 6.0).y_range();
             painter.vline(x, y, Stroke::new(1.0, Color32::from_gray(210)));
@@ -357,7 +452,7 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Option<Action>> {
             .interact(rect, Id::unique(tooltip), Sense::CLICK)
             .on_hover_cursor(CursorIcon::PointingHand);
         let (background, foreground) = button_colors(
-            choice == Some(Action::Translate),
+            command == Command::Translate,
             button.hovered(),
             button.is_pointer_button_down_on(),
         );
@@ -370,7 +465,7 @@ fn draw_toolbar(ui: &egui::Ui, toolbar: Rect) -> Option<Option<Action>> {
             foreground,
         );
         if button.on_hover_text(tooltip).clicked() {
-            clicked = Some(choice);
+            clicked = Some(command);
         }
     }
     clicked
@@ -666,6 +761,49 @@ mod tests {
             region(100, 200, 2460, 1240)
         );
     }
+
+    #[test]
+    fn late_translation_is_ignored_after_the_selection_changes() {
+        let image = RgbaImage::new(IMAGE.0, IMAGE.1);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let mut outcome = None;
+        let mut selector = Selector {
+            image: &image,
+            tasks: Arc::new(Tasks {
+                read_text: Box::new(move |region| {
+                    if region == REGION {
+                        let _ = wait.lock().unwrap().recv();
+                    }
+                    Ok(format!("{}", region.x))
+                }),
+                translate: Box::new(|text| Ok(text.to_owned())),
+            }),
+            font_error: None,
+            texture: None,
+            region: Some(REGION),
+            drag: None,
+            popup: None,
+            card: None,
+            outcome: &mut outcome,
+        };
+        let ctx = egui::Context::default();
+
+        selector.translate(&ctx, REGION);
+        selector.set_region(Some(REGION));
+        assert!(selector.popup.is_some(), "the selection did not change");
+
+        let other = region(7, 200, 300, 400);
+        selector.set_region(Some(other));
+        assert!(selector.popup.is_none());
+
+        selector.translate(&ctx, other);
+        release.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let popup = selector.popup.as_mut().unwrap();
+        assert_eq!(popup.finished_original().as_deref(), Some("7"));
+    }
+
     const SCREEN: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(2048.0, 1152.0));
 
     fn toolbar_for(left: f32, top: f32, right: f32, bottom: f32) -> Rect {

@@ -1,5 +1,7 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -7,13 +9,8 @@ use anyhow::{Context, Result, bail};
 ///
 /// `lang` is a Tesseract language code, such as `eng`.
 pub fn extract_text(image: &[u8], lang: &str) -> Result<String> {
-    let mut tesseract = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", lang])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("could not run tesseract; is it installed and on PATH?")?;
+    let mut tesseract =
+        start_tesseract(lang).context("could not run tesseract; is it installed and on PATH?")?;
 
     // Dropping stdin tells Tesseract that the image is complete.
     let mut stdin = tesseract.stdin.take().context("tesseract has no stdin")?;
@@ -35,4 +32,28 @@ pub fn extract_text(image: &[u8], lang: &str) -> Result<String> {
 
     let text = String::from_utf8(output.stdout).context("tesseract output is not valid UTF-8")?;
     Ok(text.trim().to_string())
+}
+
+/// Uses the tesseract on PATH, or else the one in the default installation folder: a program
+/// started from an app that was opened before the installation gets the old PATH.
+fn start_tesseract(lang: &str) -> io::Result<Child> {
+    let start = |program: &OsStr| {
+        Command::new(program)
+            .args(["stdin", "stdout", "-l", lang])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    match (
+        start("tesseract".as_ref()),
+        std::env::var_os("ProgramFiles"),
+    ) {
+        (Err(error), Some(folder)) if error.kind() == ErrorKind::NotFound => start(
+            PathBuf::from(folder)
+                .join(r"Tesseract-OCR\tesseract.exe")
+                .as_ref(),
+        ),
+        (result, _) => result,
+    }
 }

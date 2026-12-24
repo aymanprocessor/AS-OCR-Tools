@@ -25,8 +25,9 @@ I am an experienced full-stack developer who is new to Rust.
 - `xcap` for screen capture (also encodes the PNG)
 - `eframe` (`glow` renderer) for windows
 - Phosphor icons (MIT), from the font in `assets/`
-- `arboard` for the clipboard: the text exists only after the window has closed, when egui's own
-  clipboard is gone
+- `unicode-bidi` to order Arabic text, which egui cannot do
+- `arboard` for the clipboard, only through `clipboard::copy()`. Do not use egui's `copy_text()`:
+  without its clipboard feature it silently copies nothing
 - `rfd` for the save dialog
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
@@ -35,14 +36,15 @@ I am an experienced full-stack developer who is new to Rust.
 ## Commands
 
 ```
-cargo run                        # select an area, then translate, copy or save it from the toolbar
+cargo run                        # select an area, then translate it there, copy its text or save it
 cargo run -- path/to/image.png   # OCR and translate an image file, no window
 cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
 cargo test                       # all tests (tests/capture.rs needs a real screen)
 cargo test <name>                # tests whose name contains <name>
 ```
 
-Setup: `rustup component add rustfmt clippy`, `tesseract` on PATH (each `--lang` needs its
+Setup: `rustup component add rustfmt clippy`, `tesseract` on PATH or in its
+default folder under Program Files (each `--lang` needs its
 `.traineddata` file), and `ollama pull translategemma:4b`. The tests do not need Ollama.
 
 ## Pipeline
@@ -62,12 +64,19 @@ src/
   lib.rs         declares the modules
   ocr.rs         image -> text
   capture.rs     screen -> image, image + rectangle -> PNG (milestone 2)
-  select.rs      image -> rectangle and action, chosen with the mouse (milestone 4)
+  select.rs      window: image -> rectangle and action, chosen with the mouse (milestone 4)
+  popup.rs       the card with the translation, inside that window (milestone 5)
+  clipboard.rs   text -> system clipboard (milestone 5)
+  arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
   translate.rs   text -> translation (milestone 3)
 ```
 
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
-- `ocr`, `capture`, `select` and `translate` must not depend on each other.
+- `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
+  `select` the OCR and translation functions as `Tasks`.
+- `select` uses `popup`, and both use `arabic`. `popup` also uses `clipboard`.
+- OCR and translation run in a thread owned by a `Popup`. Changing the selection drops the `Popup`
+  and its channel, so a late result is ignored. The old request still runs to its end in Ollama.
 - Create a module file when its milestone starts, not before.
 - Add a trait only when a second implementation exists (another translator or OCR engine).
 - Move to a Cargo workspace with a shared `ocr-core` crate only when the second tool starts.
@@ -94,6 +103,8 @@ src/
   menu items are. Do not add more rules.
 - By default Ollama silently drops the start of a prompt longer than `num_ctx`. Always send
   `truncate: false` and `shift: false`. They are missing from the `/api/chat` docs; tested on 0.21.2.
+- `preload()` loads the model when the window opens. It must send the same `num_ctx` as the
+  translation, or Ollama loads the model twice.
 - Short menu items can get the wrong meaning ("Charge history" became a shipping log).
 
 ## Arabic text in egui
@@ -107,12 +118,12 @@ Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
   draw its runs from left to right.
 - "%" to the left of the number ("%15") is the standard order in Arabic text, not a bug.
 
-For milestone 5:
+`arabic.rs` does this:
 
-- Load Segoe UI from the Windows fonts folder at runtime. Do not copy it into the repo. If it is
-  missing, show a clear error.
-- The function that draws Arabic needs tests for numbers, English words, parentheses and a wrapped
-  paragraph.
+- It loads Segoe UI from the Windows fonts folder at runtime. Do not copy the font into the repo.
+  Without it only Translate fails, with an error in the card.
+- egui guesses the direction of each piece from its letters, so a right-to-left piece without Arabic
+  letters, such as ") (", is reversed and mirrored first.
 
 ## Milestones
 
@@ -122,7 +133,7 @@ For milestone 5:
 - [x] 4. Select the area with the mouse on a dimmed capture of the primary monitor (not a transparent
       window). Part A: selection that can be moved and resized. Part B: toolbar with Translate,
       Copy text, Save PNG and Cancel
-- [ ] 5. Global hotkey, copy to clipboard, result popup
+- [ ] 5. Part A: the translation in a card on the selection, with copy buttons. Part B: global hotkey
 
 ## Code rules
 

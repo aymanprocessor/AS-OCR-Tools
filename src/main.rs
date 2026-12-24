@@ -1,11 +1,13 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ocr_translator::{
-    capture, ocr,
-    select::{self, Action},
-    translate,
+    capture, clipboard, ocr,
+    select::{self, Action, Region, Tasks},
+    translate::{self, Language},
 };
+use xcap::image::RgbaImage;
 
 fn main() -> Result<()> {
     let mut lang = "eng".to_string();
@@ -13,57 +15,73 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--lang" {
-            lang = args
+            let value = args
                 .next()
-                .and_then(|value| value.into_string().ok())
                 .context("--lang needs a language code, such as eng")?;
-        } else if image_path.is_none() && !arg.to_string_lossy().starts_with('-') {
+            lang = value.to_string_lossy().into_owned();
+        } else if image_path.is_none() {
             image_path = Some(PathBuf::from(arg));
         } else {
-            bail!("usage: ocr-translator [--lang eng] [image]");
+            bail!("usage: ocr-translator [--lang <code>] [image]");
         }
     }
     let source = translate::source_language(&lang)?;
 
-    let (action, image) = match image_path {
-        Some(path) => {
-            let image = std::fs::read(&path)
-                .with_context(|| format!("could not read {}", path.display()))?;
-            (Action::Translate, image)
-        }
-        None => {
-            let screen = capture::capture_screen()?;
-            let Some((action, region)) = select::select_region(&screen)? else {
-                eprintln!("selection cancelled");
-                return Ok(());
-            };
-            let image =
-                capture::crop_to_png(&screen, region.x, region.y, region.width, region.height)?;
-            (action, image)
-        }
-    };
-
-    if action == Action::SavePng {
-        return save_png(&image);
+    match image_path {
+        Some(path) => translate_file(path, &lang, source),
+        None => select_on_screen(lang, source),
     }
+}
 
-    let text = ocr::extract_text(&image, &lang)?;
+/// Prints the text of an image file and its translation.
+fn translate_file(path: PathBuf, lang: &str, source: Language) -> Result<()> {
+    let image =
+        std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?;
+    let text = ocr::extract_text(&image, lang)?;
     if text.is_empty() {
         eprintln!("no text found");
         return Ok(());
     }
-
-    if action == Action::CopyText {
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(&text))
-            .context("could not copy the text to the clipboard")?;
-        eprintln!("text copied");
-        return Ok(());
-    }
-
     // Printed first, so the text is not lost when the translation fails.
     println!("{text}\n\n---\n");
     println!("{}", translate::translate(&text, source)?);
+    Ok(())
+}
+
+fn select_on_screen(lang: String, source: Language) -> Result<()> {
+    let screen = Arc::new(capture::capture_screen()?);
+    // A failure is not reported here: the translation itself will show it.
+    std::thread::spawn(translate::preload);
+
+    let tasks = Tasks {
+        read_text: Box::new({
+            let (screen, lang) = (screen.clone(), lang.clone());
+            move |region| ocr::extract_text(&crop(&screen, region)?, &lang)
+        }),
+        translate: Box::new(move |text| translate::translate(text, source)),
+    };
+    let Some((action, region)) = select::select_region(&screen, tasks)? else {
+        return Ok(());
+    };
+
+    let image = crop(&screen, region)?;
+    match action {
+        Action::SavePng => save_png(&image),
+        Action::CopyText => copy_text(&ocr::extract_text(&image, &lang)?),
+    }
+}
+
+fn crop(screen: &RgbaImage, region: Region) -> Result<Vec<u8>> {
+    capture::crop_to_png(screen, region.x, region.y, region.width, region.height)
+}
+
+fn copy_text(text: &str) -> Result<()> {
+    if text.is_empty() {
+        eprintln!("no text found");
+        return Ok(());
+    }
+    clipboard::copy(text)?;
+    eprintln!("text copied");
     Ok(())
 }
 
