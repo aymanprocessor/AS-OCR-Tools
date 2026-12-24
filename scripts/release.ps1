@@ -34,5 +34,6 @@ rsign verify -P $publicKey -x out/signature out/as-ocr-tools.exe
 } | ConvertTo-Json | Set-Content out/latest.json
 Remove-Item out/signature
 $hash = (Get-FileHash out/as-ocr-tools.exe).Hash.ToLower()
-"$hash  as-ocr-tools.exe" | Set-Content out/SHA256SUMS.txt
+# With "\n" alone, because `sha256sum -c` does not accept the line ends of Windows.
+"$hash  as-ocr-tools.exe`n" | Set-Content out/SHA256SUMS.txt -NoNewline
 $part.Groups[1].Value.Trim() | Set-Content out/notes.md

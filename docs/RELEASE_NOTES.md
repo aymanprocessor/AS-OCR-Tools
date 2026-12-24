@@ -2,6 +2,11 @@
 
 The workflow puts the part about a version on its release page.
 
+## 0.2.1
+
+- A small release to try the updates. The program itself is the same as 0.2.0.
+- `SHA256SUMS.txt` can now be checked with `sha256sum -c`.
+
 ## 0.2.0
 
 The first public release.
