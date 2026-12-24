@@ -46,7 +46,7 @@ const SELECTION_KEYS: [(&str, &str); 5] = [
     ("Cancel", "Esc"),
 ];
 
-/// Mixes Arabic, a number and a name, like a real bubble.
+/// Mixes Arabic, a number and punctuation, like a real bubble.
 const PREVIEW: &str = "أسرع! بقيت 5 دقائق فقط... هل أنت مستعد؟";
 
 /// Shows the settings, first at `page`, until the user closes the window.

@@ -141,6 +141,8 @@ src/
   when the user pressed the button. Nothing is downloaded before that either.
 - The signature covers the program and, as its trusted comment, `AS OCR Tools <version>`, so an old
   release cannot be offered as a new one. Nothing unchecked is written to the disk.
+- The update is downloaded in pieces over 4 connections. From here one connection to GitHub gave
+  between 0.1 and 2.7 MB/s; four took 5 to 19 seconds for 10 MB. No single GitHub server was always fast.
 - There is no installer. Windows lets a running program be renamed, so the old file becomes
   `as-ocr-tools.old.exe` and the new one takes its place. The background process sees that its file
   has another time and starts again. It must first release the hotkey and the lock.

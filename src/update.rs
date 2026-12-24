@@ -2,15 +2,18 @@
 
 use std::fmt::{self, Display, Formatter};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, SystemTime};
+use std::{ptr, thread};
 
 use anyhow::{Context, Result, bail, ensure};
 use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
-use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, ResponseExt};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::core::w;
@@ -22,10 +25,16 @@ const LATEST: &str =
 /// Belongs to the secret key that signs the releases. Changing it cuts off installed programs.
 const PUBLIC_KEY: &str = "RWTd15rgEglHn0Bd9xQ5g5bokmvW0/5PPJLj6fwyVZvjOcDdV5cnfeHv";
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// For one request. A download has many, and goes on after a slow one.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// Eight were not faster than four.
+const CONNECTIONS: usize = 4;
+/// How many bytes one request asks for. The program in the tests has only a few bytes.
+const PIECE: usize = if cfg!(test) { 4 } else { 512 * 1024 };
+const MAX_FAILURES: usize = 3;
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
 /// Far more than the program needs.
-const MAX_SIZE: u64 = 200 * 1024 * 1024;
+const MAX_SIZE: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Version([u32; 3]);
@@ -71,7 +80,7 @@ pub fn check() -> Result<Option<Update>> {
 }
 
 fn check_at(url: &str, current: Version) -> Result<Option<Update>> {
-    let latest: Value = agent(CHECK_TIMEOUT)
+    let latest: Value = agent()
         .get(url)
         .call()
         .context("could not ask GitHub for the newest version")?
@@ -100,33 +109,112 @@ pub fn install(update: &Update, progress: impl Fn(f32)) -> Result<()> {
 }
 
 /// Downloads the program into memory, so that nothing unchecked is ever on the disk.
+///
+/// A single connection to GitHub is often very slow while another one is fast. With several, the
+/// fast ones download most of the pieces.
 fn download(update: &Update, public_key: &str, progress: impl Fn(f32)) -> Result<Vec<u8>> {
-    let mut response = agent(DOWNLOAD_TIMEOUT)
-        .get(&update.url)
-        .call()
-        .context("could not download the update")?;
-    let size = response.body().content_length();
-    let mut program = Vec::new();
-    let mut reader = response.body_mut().as_reader().take(MAX_SIZE + 1);
-    let mut piece = vec![0; 64 * 1024];
-    loop {
-        let length = reader
-            .read(&mut piece)
-            .context("the download of the update stopped")?;
-        if length == 0 {
-            break;
-        }
-        program.extend_from_slice(&piece[..length]);
-        if let Some(size) = size {
-            progress(program.len() as f32 / size.max(1) as f32);
-        }
-    }
+    let (address, size) = find_file(&update.url).context("could not download the update")?;
     ensure!(
-        program.len() as u64 <= MAX_SIZE,
+        size <= MAX_SIZE,
         "the update is too large to be this program"
     );
+    let mut program = vec![0; size];
+    let next_piece = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let (sender, parts) = mpsc::channel();
+        for _ in 0..CONNECTIONS {
+            let sender = sender.clone();
+            let (address, next_piece) = (&address, &next_piece);
+            scope.spawn(move || {
+                let agent = agent();
+                loop {
+                    let start = next_piece.fetch_add(1, Ordering::Relaxed) * PIECE;
+                    if start >= size {
+                        return;
+                    }
+                    let piece = start..size.min(start + PIECE);
+                    if let Err(error) = download_piece(&agent, address, piece, &sender) {
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                }
+            });
+        }
+        // Without this one, the loop ends when the last thread does.
+        drop(sender);
+        let mut done = 0;
+        for part in parts {
+            let (start, bytes): (usize, Vec<u8>) =
+                part.context("the download of the update stopped")?;
+            program[start..start + bytes.len()].copy_from_slice(&bytes);
+            done += bytes.len();
+            progress(done as f32 / size as f32);
+        }
+        anyhow::Ok(())
+    })?;
     verify(&program, update, public_key).context("the update was not installed")?;
     Ok(program)
+}
+
+/// Returns the address that GitHub sends `url` to, and the size of the file there.
+fn find_file(url: &str) -> Result<(String, usize)> {
+    let response = agent().get(url).header("Range", "bytes=0-0").call()?;
+    let size = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|range| range.to_str().ok()?.rsplit('/').next()?.parse().ok())
+        .context("the server did not send the size of the file")?;
+    Ok((response.get_uri().to_string(), size))
+}
+
+/// Sends the bytes of `piece` and where they start. After an error it goes on from where it was,
+/// and gives up when several requests in a row got nothing.
+fn download_piece(
+    agent: &Agent,
+    address: &str,
+    mut piece: Range<usize>,
+    sender: &Sender<Result<(usize, Vec<u8>)>>,
+) -> Result<()> {
+    let mut failures = 0;
+    while !piece.is_empty() {
+        let start = piece.start;
+        let result = request_piece(agent, address, &mut piece, sender);
+        failures = if piece.start > start { 0 } else { failures + 1 };
+        if failures == MAX_FAILURES {
+            return result.and_then(|()| bail!("the server sent nothing"));
+        }
+        if failures > 0 {
+            thread::sleep(RETRY_PAUSE);
+        }
+    }
+    Ok(())
+}
+
+/// Moves the start of `piece` past the bytes that it got.
+fn request_piece(
+    agent: &Agent,
+    address: &str,
+    piece: &mut Range<usize>,
+    sender: &Sender<Result<(usize, Vec<u8>)>>,
+) -> Result<()> {
+    let range = format!("bytes={}-{}", piece.start, piece.end - 1);
+    let mut response = agent.get(address).header("Range", range).call()?;
+    ensure!(
+        response.status() == 206,
+        "the server did not send a part of the file"
+    );
+    let mut reader = response.body_mut().as_reader();
+    loop {
+        let mut bytes = vec![0; 64 * 1024];
+        let length = reader.read(&mut bytes)?;
+        if length == 0 {
+            return Ok(());
+        }
+        ensure!(length <= piece.len(), "the server sent too much");
+        bytes.truncate(length);
+        sender.send(Ok((piece.start, bytes)))?;
+        piece.start += length;
+    }
 }
 
 /// Fails unless the owner of the secret key signed `program` as this version.
@@ -215,14 +303,14 @@ pub fn open_page(url: &str) {
     };
 }
 
-fn agent(timeout: Duration) -> Agent {
+fn agent() -> Agent {
     // The TLS and the certificates of Windows.
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)
         .build();
     Agent::config_builder()
-        .timeout_global(Some(timeout))
+        .timeout_global(Some(TIMEOUT))
         .https_only(!cfg!(test))
         .tls_config(tls)
         .user_agent("as-ocr-tools")
@@ -234,8 +322,7 @@ fn agent(timeout: Duration) -> Agent {
 mod tests {
     use std::cell::Cell;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::thread;
+    use std::net::{TcpListener, TcpStream};
 
     use serde_json::json;
 
@@ -249,29 +336,56 @@ mod tests {
         ztzCJgt7Y5Yzy9kDfUWxIKnktQyYfOkdqslheZ9WNP4La0V6dIPm4LLnl6f62JmA1irUgNCWbCbWRF3FUOncDA==";
     const PROGRAM: &[u8] = b"new program";
 
-    /// Answers one request with `body`, and says that it has `length` bytes.
-    fn serve(status: u16, body: &[u8], length: usize) -> String {
+    /// Answers one request with `body`.
+    fn serve(status: u16, body: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
-        let body = body.to_vec();
+        let length = body.len();
+        let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n{body}");
         thread::spawn(move || {
             let mut reader = BufReader::new(listener.accept().unwrap().0);
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 2 {
-                line.clear();
+            read_head(&mut reader);
+            reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    fn read_head(reader: &mut BufReader<TcpStream>) -> String {
+        let mut head = String::new();
+        while reader.read_line(&mut head).unwrap() > 2 {}
+        head
+    }
+
+    /// Sends the parts of `file` that are asked for, and says that it has `size` bytes. One answer
+    /// has at most `limit` bytes; then the connection closes.
+    fn serve_parts(file: &[u8], size: usize, limit: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let file = file.to_vec();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let head = read_head(&mut reader).to_lowercase();
+                let range = head.split("range: bytes=").nth(1).unwrap();
+                let (start, end) = range.lines().next().unwrap().split_once('-').unwrap();
+                let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+                let answer = format!(
+                    "HTTP/1.1 206 X\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes {start}-{end}/{size}\r\n\r\n",
+                    end + 1 - start
+                );
+                let end = (end + 1).min(start + limit).min(file.len());
+                let part = file.get(start..end).unwrap_or_default();
+                let stream = reader.get_mut();
+                stream.write_all(answer.as_bytes()).unwrap();
+                stream.write_all(part).unwrap();
             }
-            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
-            reader.get_mut().write_all(head.as_bytes()).unwrap();
-            reader.get_mut().write_all(&body).unwrap();
         });
         url
     }
 
     fn check_answer(status: u16, body: &str) -> Result<Option<Update>> {
-        check_at(
-            &serve(status, body.as_bytes(), body.len()),
-            Version([0, 2, 0]),
-        )
+        check_at(&serve(status, body), Version([0, 2, 0]))
     }
 
     fn update(version: [u32; 3], url: String) -> Update {
@@ -322,17 +436,20 @@ mod tests {
 
     #[test]
     fn signed_program_is_downloaded() {
-        let seen = Cell::new(0.0);
-        let update = update([0, 2, 0], serve(200, PROGRAM, PROGRAM.len()));
-        let program = download(&update, TEST_KEY, |part| seen.set(part)).unwrap();
-        assert_eq!(program, PROGRAM);
-        assert_eq!(seen.get(), 1.0);
+        // The second server closes every connection after one byte.
+        for limit in [PROGRAM.len(), 1] {
+            let seen = Cell::new(0.0);
+            let update = update([0, 2, 0], serve_parts(PROGRAM, PROGRAM.len(), limit));
+            let program = download(&update, TEST_KEY, |part| seen.set(part)).unwrap();
+            assert_eq!(program, PROGRAM);
+            assert_eq!(seen.get(), 1.0);
+        }
     }
 
     #[test]
     fn anything_else_is_refused() {
-        let error = |version, body: &[u8], length, key| {
-            let update = update(version, serve(200, body, length));
+        let error = |version, file: &[u8], size, key| {
+            let update = update(version, serve_parts(file, size, size));
             format!("{:#}", download(&update, key, |_| {}).unwrap_err())
         };
         let changed = b"bad program";
@@ -341,6 +458,9 @@ mod tests {
         assert!(error([0, 3, 0], PROGRAM, length, TEST_KEY).contains("another version"));
         assert!(error([0, 2, 0], PROGRAM, length + 5, TEST_KEY).contains("stopped"));
         assert!(error([0, 2, 0], PROGRAM, length, "").contains("no key"));
+        assert!(error([0, 2, 0], PROGRAM, MAX_SIZE + 1, TEST_KEY).contains("too large"));
+        let whole = update([0, 2, 0], serve(200, "new program"));
+        assert!(download(&whole, TEST_KEY, |_| {}).is_err());
     }
 
     #[test]

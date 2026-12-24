@@ -2,6 +2,13 @@
 
 The workflow puts the part about a version on its release page.
 
+## 0.2.2
+
+- Updates are downloaded over four connections, so one slow connection does not hold them up. This
+  starts with the update after this one.
+- A download that is interrupted goes on from where it stopped.
+- Another example text in the settings.
+
 ## 0.2.1
 
 - A small release to try the updates. The program itself is the same as 0.2.0.
