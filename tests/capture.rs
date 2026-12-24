@@ -1,15 +1,19 @@
-//! These tests need a real screen.
+//! This test needs a real screen.
 
-use ocr_translator::capture::capture_region;
-
-#[test]
-fn returns_region_with_requested_size() {
-    let png = capture_region(10, 20, 300, 200).unwrap();
-    let image = xcap::image::load_from_memory(&png).unwrap();
-    assert_eq!((image.width(), image.height()), (300, 200));
-}
+use ocr_translator::capture::capture_screen;
+use xcap::Monitor;
 
 #[test]
-fn region_outside_screen_is_an_error() {
-    assert!(capture_region(0, 0, 100_000, 100_000).is_err());
+fn captures_the_whole_primary_monitor() {
+    let monitor = Monitor::all()
+        .unwrap()
+        .into_iter()
+        .find(|monitor| monitor.is_primary().unwrap())
+        .unwrap();
+    let image = capture_screen().unwrap();
+    assert!(image.width() > 0 && image.height() > 0);
+    assert_eq!(
+        image.dimensions(),
+        (monitor.width().unwrap(), monitor.height().unwrap())
+    );
 }

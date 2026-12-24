@@ -1,0 +1,497 @@
+use anyhow::{Result, anyhow};
+use eframe::egui::{
+    self, Color32, ColorImage, CursorIcon, Key, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
+    TextureId, TextureOptions, Vec2, ViewportBuilder, ViewportCommand, pos2, vec2,
+};
+use xcap::image::RgbaImage;
+
+/// Shortest side of a selection, in image pixels.
+const MIN_SIDE: u32 = 10;
+
+// Sizes below are in points: physical pixels divided by the display scaling.
+const HANDLE_RADIUS: f32 = 4.5;
+/// Larger than the drawn handle, so that it is easy to grab.
+const HANDLE_REACH: f32 = 10.0;
+
+/// A rectangle in image pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Shows `image`, a capture of the primary monitor, on that monitor and lets the user
+/// select a rectangle on it.
+///
+/// Enter confirms the selection. Returns `None` when the user cancels with Esc or a right click.
+pub fn select_region(image: &RgbaImage) -> Result<Option<Region>> {
+    let options = eframe::NativeOptions {
+        // Fullscreen uses the monitor that holds the window. The primary one starts at (0, 0).
+        viewport: ViewportBuilder::default()
+            .with_position([0.0, 0.0])
+            .with_decorations(false)
+            .with_fullscreen(true),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let mut outcome = None;
+    eframe::run_native(
+        "Select an area",
+        options,
+        Box::new(|creation| {
+            let ctx = &creation.egui_ctx;
+            // Ctrl+plus would enlarge the image, so it would no longer match the screen.
+            ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            Ok(Box::new(Selector {
+                image,
+                texture: None,
+                region: None,
+                drag: None,
+                outcome: &mut outcome,
+            }))
+        }),
+    )
+    .map_err(|error| anyhow!("the selection window failed: {error}"))?;
+    Ok(outcome)
+}
+
+struct Selector<'a> {
+    image: &'a RgbaImage,
+    /// Loaded in the first frame: before it, egui does not know the largest size that the GPU
+    /// accepts and refuses images wider than 2048 pixels.
+    texture: Option<TextureHandle>,
+    region: Option<Region>,
+    drag: Option<Drag>,
+    outcome: &'a mut Option<Region>,
+}
+
+/// What the left button is doing since it was pressed at `start`, in image pixels.
+struct Drag {
+    start: (u32, u32),
+    /// The selection when the button was pressed.
+    original: Option<Region>,
+    kind: DragKind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    New,
+    Move,
+    Resize(Handle),
+}
+
+/// A round handle: -1 is the left or top edge, 1 the right or bottom edge, 0 the middle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Handle {
+    x: i32,
+    y: i32,
+}
+
+const HANDLES: [Handle; 8] = [
+    Handle { x: -1, y: -1 },
+    Handle { x: 0, y: -1 },
+    Handle { x: 1, y: -1 },
+    Handle { x: 1, y: 0 },
+    Handle { x: 1, y: 1 },
+    Handle { x: 0, y: 1 },
+    Handle { x: -1, y: 1 },
+    Handle { x: -1, y: 0 },
+];
+
+impl eframe::App for Selector<'_> {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.viewport_rect();
+
+        self.handle_mouse(&ctx, screen);
+        let texture = self
+            .texture
+            .get_or_insert_with(|| load_texture(&ctx, self.image))
+            .id();
+        self.draw(ui.painter(), screen, texture);
+
+        // The right button cancels on release, not on press: otherwise the release reaches the
+        // program behind the closed window and opens its context menu.
+        let (cancel, confirm) = ctx.input(|input| {
+            (
+                input.key_pressed(Key::Escape) || input.pointer.secondary_released(),
+                input.key_pressed(Key::Enter),
+            )
+        });
+        if cancel {
+            close(&ctx);
+        } else if confirm && self.drag.is_none() && self.region.is_some() {
+            *self.outcome = self.region;
+            close(&ctx);
+        }
+    }
+}
+
+impl Selector<'_> {
+    fn handle_mouse(&mut self, ctx: &egui::Context, screen: Rect) {
+        let (position, press_origin, pressed, released) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.latest_pos(),
+                pointer.press_origin(),
+                pointer.primary_pressed(),
+                pointer.primary_released(),
+            )
+        });
+        let Some(position) = position else { return };
+
+        if pressed {
+            // The mouse can move between the press and this frame.
+            let origin = press_origin.unwrap_or(position);
+            self.drag = Some(Drag {
+                start: to_image_pixel(origin, screen.size(), self.image.dimensions()),
+                original: self.region,
+                kind: self.drag_kind_at(origin, screen),
+            });
+        }
+        if let Some(drag) = &self.drag {
+            let end = to_image_pixel(position, screen.size(), self.image.dimensions());
+            self.region = drag.apply(end, self.image.dimensions());
+        }
+        if released {
+            self.drag = None;
+        }
+
+        let kind = match &self.drag {
+            Some(drag) => drag.kind,
+            None => self.drag_kind_at(position, screen),
+        };
+        ctx.set_cursor_icon(cursor_icon(kind));
+    }
+
+    /// What a drag that starts at `position` does.
+    fn drag_kind_at(&self, position: Pos2, screen: Rect) -> DragKind {
+        let Some(region) = self.region else {
+            return DragKind::New;
+        };
+        let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
+        // The nearest one, because the handles of a small selection overlap.
+        let nearest = HANDLES
+            .into_iter()
+            .map(|handle| (handle, handle.position(selection).distance(position)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match nearest {
+            Some((handle, distance)) if distance <= HANDLE_REACH => DragKind::Resize(handle),
+            _ if selection.contains(position) => DragKind::Move,
+            _ => DragKind::New,
+        }
+    }
+
+    fn draw(&self, painter: &Painter, screen: Rect, texture: TextureId) {
+        let whole_image = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(texture, screen, whole_image, Color32::WHITE);
+
+        let dim = Color32::from_black_alpha(128);
+        let Some(region) = self.region else {
+            painter.rect_filled(screen, 0.0, dim);
+            return;
+        };
+
+        let selection = to_screen_rect(region, screen.size(), self.image.dimensions());
+        let (left, right) = (selection.left(), selection.right());
+        for around in [
+            Rect::from_min_max(screen.min, pos2(screen.right(), selection.top())),
+            Rect::from_min_max(pos2(screen.left(), selection.bottom()), screen.max),
+            Rect::from_x_y_ranges(screen.left()..=left, selection.y_range()),
+            Rect::from_x_y_ranges(right..=screen.right(), selection.y_range()),
+        ] {
+            painter.rect_filled(around, 0.0, dim);
+        }
+
+        let outline = [
+            selection.left_top(),
+            selection.right_top(),
+            selection.right_bottom(),
+            selection.left_bottom(),
+            selection.left_top(),
+        ];
+        let border = Stroke::new(1.5, Color32::WHITE);
+        painter.extend(Shape::dashed_line(&outline, border, 5.0, 4.0));
+        for handle in HANDLES {
+            painter.circle(
+                handle.position(selection),
+                HANDLE_RADIUS,
+                Color32::WHITE,
+                Stroke::new(1.0, Color32::from_gray(60)),
+            );
+        }
+    }
+}
+
+impl Drag {
+    /// The selection once the mouse is at `end`.
+    fn apply(&self, end: (u32, u32), image: (u32, u32)) -> Option<Region> {
+        let delta = (
+            end.0 as i32 - self.start.0 as i32,
+            end.1 as i32 - self.start.1 as i32,
+        );
+        match self.kind {
+            // A drag that is too small, such as a click, keeps the previous selection.
+            DragKind::New => region_between(self.start, end).or(self.original),
+            DragKind::Move => self.original.map(|region| move_by(region, delta, image)),
+            DragKind::Resize(handle) => self
+                .original
+                .map(|region| resize(region, handle, delta, image)),
+        }
+    }
+}
+
+impl Handle {
+    fn position(self, selection: Rect) -> Pos2 {
+        selection.center() + vec2(self.x as f32, self.y as f32) * selection.size() / 2.0
+    }
+}
+
+fn load_texture(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
+    let size = [image.width() as usize, image.height() as usize];
+    let pixels = ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    ctx.load_texture("screen", pixels, TextureOptions::NEAREST)
+}
+
+/// Closes the window. It is hidden first, because it is destroyed only after the event loop
+/// has stopped, so it could stay on screen during OCR and translation.
+fn close(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    ctx.send_viewport_cmd(ViewportCommand::Close);
+}
+
+fn cursor_icon(kind: DragKind) -> CursorIcon {
+    match kind {
+        DragKind::New => CursorIcon::Crosshair,
+        DragKind::Move => CursorIcon::Move,
+        DragKind::Resize(Handle { x: 0, .. }) => CursorIcon::ResizeVertical,
+        DragKind::Resize(Handle { y: 0, .. }) => CursorIcon::ResizeHorizontal,
+        DragKind::Resize(Handle { x, y }) if x == y => CursorIcon::ResizeNwSe,
+        DragKind::Resize(_) => CursorIcon::ResizeNeSw,
+    }
+}
+
+/// Converts a mouse position, in points, to the image pixel under it.
+///
+/// Uses the ratio of the two sizes, so it holds at any display scaling. Positions outside
+/// the window, which a drag can produce, move to the nearest edge.
+fn to_image_pixel(position: Pos2, window: Vec2, image: (u32, u32)) -> (u32, u32) {
+    // Rounded, because 13 pixels at 125% can come back as 12.999999. `as u32` turns negative
+    // numbers into 0.
+    let convert = |position: f32, window: f32, image: u32| {
+        ((position * image as f32 / window).round() as u32).min(image.saturating_sub(1))
+    };
+    (
+        convert(position.x, window.x, image.0),
+        convert(position.y, window.y, image.1),
+    )
+}
+
+/// Converts a region of the image to the rectangle, in points, that shows it.
+fn to_screen_rect(region: Region, window: Vec2, image: (u32, u32)) -> Rect {
+    let scale = window / vec2(image.0 as f32, image.1 as f32);
+    Rect::from_min_size(
+        (vec2(region.x as f32, region.y as f32) * scale).to_pos2(),
+        vec2(region.width as f32, region.height as f32) * scale,
+    )
+}
+
+/// The rectangle with `a` and `b` as opposite corners, both included, or `None` if it is
+/// too small.
+fn region_between(a: (u32, u32), b: (u32, u32)) -> Option<Region> {
+    let region = Region {
+        x: a.0.min(b.0),
+        y: a.1.min(b.1),
+        width: a.0.abs_diff(b.0) + 1,
+        height: a.1.abs_diff(b.1) + 1,
+    };
+    (region.width >= MIN_SIDE && region.height >= MIN_SIDE).then_some(region)
+}
+
+/// Moves `region` without changing its size or leaving the image.
+fn move_by(region: Region, delta: (i32, i32), image: (u32, u32)) -> Region {
+    let shift = |start: u32, delta: i32, length: u32, limit: u32| {
+        start.saturating_add_signed(delta).min(limit - length)
+    };
+    Region {
+        x: shift(region.x, delta.0, region.width, image.0),
+        y: shift(region.y, delta.1, region.height, image.1),
+        ..region
+    }
+}
+
+/// Moves the edges that `handle` holds. They stop at the edge of the image and `MIN_SIDE`
+/// before the opposite edge.
+fn resize(region: Region, handle: Handle, delta: (i32, i32), image: (u32, u32)) -> Region {
+    let (x, width) = resize_side(region.x, region.width, handle.x, delta.0, image.0);
+    let (y, height) = resize_side(region.y, region.height, handle.y, delta.1, image.1);
+    Region {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// `resize()` for one axis. Returns the new start and length.
+fn resize_side(start: u32, length: u32, edge: i32, delta: i32, limit: u32) -> (u32, u32) {
+    let end = start + length;
+    match edge {
+        -1 => {
+            let start = start.saturating_add_signed(delta).min(end - MIN_SIDE);
+            (start, end - start)
+        }
+        1 => {
+            let end = end
+                .saturating_add_signed(delta)
+                .clamp(start + MIN_SIDE, limit);
+            (start, end - start)
+        }
+        _ => (start, length),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAGE: (u32, u32) = (2560, 1440);
+    const REGION: Region = region(100, 200, 300, 400);
+
+    const fn region(x: u32, y: u32, width: u32, height: u32) -> Region {
+        Region {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn position_is_unchanged_at_100_percent() {
+        let window = vec2(2560.0, 1440.0);
+        assert_eq!(to_image_pixel(pos2(0.0, 0.0), window, IMAGE), (0, 0));
+        assert_eq!(
+            to_image_pixel(pos2(801.0, 333.0), window, IMAGE),
+            (801, 333)
+        );
+        assert_eq!(
+            to_image_pixel(pos2(2559.0, 1439.0), window, IMAGE),
+            (2559, 1439)
+        );
+    }
+
+    /// Windows reports the mouse in physical pixels and egui divides them by the scaling, so
+    /// every physical pixel must survive the round trip.
+    #[test]
+    fn every_pixel_converts_back_at_each_scaling() {
+        for scaling in [1.0, 1.25, 1.5, 1.75] {
+            let window = vec2(2560.0, 1440.0) / scaling;
+            for x in 0..2560 {
+                let y = x % 1440;
+                let position = pos2(x as f32 / scaling, y as f32 / scaling);
+                assert_eq!(to_image_pixel(position, window, IMAGE), (x, y), "{scaling}");
+            }
+        }
+    }
+
+    #[test]
+    fn position_outside_the_window_moves_to_the_edge() {
+        let window = vec2(2048.0, 1152.0);
+        assert_eq!(to_image_pixel(pos2(-50.0, -1.0), window, IMAGE), (0, 0));
+        assert_eq!(
+            to_image_pixel(pos2(5000.0, 1152.0), window, IMAGE),
+            (2559, 1439)
+        );
+    }
+
+    #[test]
+    fn region_is_drawn_where_it_was_selected() {
+        let at_125 = to_screen_rect(REGION, vec2(2048.0, 1152.0), IMAGE);
+        assert_eq!(
+            at_125,
+            Rect::from_min_size(pos2(80.0, 160.0), vec2(240.0, 320.0))
+        );
+    }
+
+    #[test]
+    fn all_four_drag_directions_give_the_same_region() {
+        let expected = Some(region(100, 50, 201, 31));
+        assert_eq!(region_between((100, 50), (300, 80)), expected);
+        assert_eq!(region_between((300, 80), (100, 50)), expected);
+        assert_eq!(region_between((300, 50), (100, 80)), expected);
+        assert_eq!(region_between((100, 80), (300, 50)), expected);
+    }
+
+    #[test]
+    fn small_drag_keeps_the_previous_selection() {
+        assert_eq!(region_between((0, 0), (8, 100)), None);
+        assert_eq!(region_between((0, 0), (100, 8)), None);
+        assert!(region_between((0, 0), (9, 9)).is_some());
+
+        let drag = Drag {
+            start: (1000, 1000),
+            original: Some(REGION),
+            kind: DragKind::New,
+        };
+        assert_eq!(drag.apply((1003, 1003), IMAGE), Some(REGION));
+        assert_eq!(
+            drag.apply((1019, 1029), IMAGE),
+            Some(region(1000, 1000, 20, 30))
+        );
+    }
+
+    #[test]
+    fn move_stops_at_the_edges_of_the_image() {
+        assert_eq!(move_by(REGION, (-30, 50), IMAGE), region(70, 250, 300, 400));
+        assert_eq!(move_by(REGION, (-500, -500), IMAGE), region(0, 0, 300, 400));
+        assert_eq!(
+            move_by(REGION, (9000, 9000), IMAGE),
+            region(2260, 1040, 300, 400)
+        );
+    }
+
+    #[test]
+    fn each_handle_moves_only_its_own_edges() {
+        let expected = [
+            region(110, 220, 290, 380), // top left
+            region(100, 220, 300, 380), // top
+            region(100, 220, 310, 380), // top right
+            region(100, 200, 310, 400), // right
+            region(100, 200, 310, 420), // bottom right
+            region(100, 200, 300, 420), // bottom
+            region(110, 200, 290, 420), // bottom left
+            region(110, 200, 290, 400), // left
+        ];
+        for (handle, expected) in HANDLES.into_iter().zip(expected) {
+            assert_eq!(
+                resize(REGION, handle, (10, 20), IMAGE),
+                expected,
+                "{handle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_stops_at_the_opposite_edge_and_at_the_image() {
+        let [top_left, .., bottom_right] = [HANDLES[0], HANDLES[4]];
+        assert_eq!(
+            resize(REGION, top_left, (9000, 9000), IMAGE),
+            region(390, 590, 10, 10)
+        );
+        assert_eq!(
+            resize(REGION, top_left, (-9000, -9000), IMAGE),
+            region(0, 0, 400, 600)
+        );
+        assert_eq!(
+            resize(REGION, bottom_right, (-9000, -9000), IMAGE),
+            region(100, 200, 10, 10)
+        );
+        assert_eq!(
+            resize(REGION, bottom_right, (9000, 9000), IMAGE),
+            region(100, 200, 2460, 1240)
+        );
+    }
+}

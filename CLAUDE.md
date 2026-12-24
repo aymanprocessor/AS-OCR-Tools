@@ -23,6 +23,7 @@ I am an experienced full-stack developer who is new to Rust.
 - Rust, stable toolchain
 - Tesseract, called as a command-line program through `std::process::Command`
 - `xcap` for screen capture (also encodes the PNG)
+- `eframe` (`glow` renderer) for windows
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking, no TLS) and `serde_json` to talk to Ollama
 - `anyhow` for errors
@@ -30,10 +31,10 @@ I am an experienced full-stack developer who is new to Rust.
 ## Commands
 
 ```
-cargo run                        # OCR a fixed rectangle of the primary monitor, translate to Arabic
-cargo run -- path/to/image.png   # same for an image file
+cargo run                        # select an area with the mouse, OCR it, translate to Arabic
+cargo run -- path/to/image.png   # same for an image file, no window
 cargo run -- --lang fra image.png  # source language: eng (default), fra, deu, spa
-cargo test                       # all tests (the capture tests need a real screen)
+cargo test                       # all tests (tests/capture.rs needs a real screen)
 cargo test <name>                # tests whose name contains <name>
 ```
 
@@ -44,7 +45,7 @@ Setup: `rustup component add rustfmt clippy`, `tesseract` on PATH (each `--lang`
 
 ```mermaid
 flowchart LR
-    A[Select area] --> B[Capture pixels] --> C[OCR] --> D[Translate] --> E[Show result]
+    A[Capture screen] --> B[Select area and crop] --> C[OCR] --> D[Translate] --> E[Show result]
 ```
 
 ## Architecture
@@ -56,12 +57,13 @@ src/
   main.rs        starts the program, connects the modules
   lib.rs         declares the modules
   ocr.rs         image -> text
-  capture.rs     screen -> image (milestone 2)
+  capture.rs     screen -> image, image + rectangle -> PNG (milestone 2)
+  select.rs      image -> rectangle, chosen with the mouse (milestone 4)
   translate.rs   text -> translation (milestone 3)
 ```
 
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
-- `ocr`, `capture` and `translate` must not depend on each other.
+- `ocr`, `capture`, `select` and `translate` must not depend on each other.
 - Create a module file when its milestone starts, not before.
 - Add a trait only when a second implementation exists (another translator or OCR engine).
 - Move to a Cargo workspace with a shared `ocr-core` crate only when the second tool starts.
@@ -90,12 +92,32 @@ src/
   `truncate: false` and `shift: false`. They are missing from the `/api/chat` docs; tested on 0.21.2.
 - Short menu items can get the wrong meaning ("Charge history" became a shipping log).
 
+## Arabic text in egui
+
+Tested on egui 0.38.1. Letters always connect, but egui has no bidi support:
+
+- Plain egui reverses the word order, even on one line.
+- With Segoe UI alone, one Arabic line is correct, but numbers and English words inside it come out
+  reversed and a wrapped paragraph starts with its last line.
+- Correct: Segoe UI, wrap the text in reading order, then reorder each line with `unicode-bidi` and
+  draw its runs from left to right.
+- "%" to the left of the number ("%15") is the standard order in Arabic text, not a bug.
+
+For milestone 5:
+
+- Load Segoe UI from the Windows fonts folder at runtime. Do not copy it into the repo. If it is
+  missing, show a clear error.
+- The function that draws Arabic needs tests for numbers, English words, parentheses and a wrapped
+  paragraph.
+
 ## Milestones
 
 - [x] 1. OCR an image file passed as an argument (`extract_text()` in `ocr.rs`)
 - [x] 2. Capture the screen and crop a fixed rectangle, then OCR it
 - [x] 3. Translate the extracted text
-- [ ] 4. Select the area with the mouse on a transparent overlay
+- [ ] 4. Select the area with the mouse on a dimmed capture of the primary monitor (not a transparent
+      window). Part A: selection that can be moved and resized. Part B: toolbar with Translate,
+      Copy text, Save PNG and Cancel
 - [ ] 5. Global hotkey, copy to clipboard, result popup
 
 ## Code rules

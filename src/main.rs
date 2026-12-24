@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use ocr_translator::{capture, ocr, translate};
+use ocr_translator::{capture, ocr, select, translate};
 
 fn main() -> Result<()> {
     let mut lang = "eng".to_string();
@@ -25,8 +25,14 @@ fn main() -> Result<()> {
         Some(path) => {
             std::fs::read(&path).with_context(|| format!("could not read {}", path.display()))?
         }
-        // Milestone 4 replaces the fixed rectangle with a mouse selection.
-        None => capture::capture_region(0, 0, 800, 600)?,
+        None => {
+            let screen = capture::capture_screen()?;
+            let Some(region) = select::select_region(&screen)? else {
+                eprintln!("selection cancelled");
+                return Ok(());
+            };
+            capture::crop_to_png(&screen, region.x, region.y, region.width, region.height)?
+        }
     };
 
     let text = ocr::extract_text(&image, &lang)?;
