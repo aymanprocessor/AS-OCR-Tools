@@ -1,14 +1,12 @@
-use std::path::Path;
-
 use ocr_translator::ocr::extract_text;
 
 #[test]
 fn reads_text_from_image() {
-    let text = extract_text(Path::new("tests/fixtures/hello.png")).unwrap();
+    let text = extract_text(include_bytes!("fixtures/hello.png")).unwrap();
     assert!(text.contains("Hello from Rust"), "got: {text}");
 }
 
 #[test]
-fn missing_image_is_an_error() {
-    assert!(extract_text(Path::new("tests/fixtures/missing.png")).is_err());
+fn invalid_image_is_an_error() {
+    assert!(extract_text(b"not an image").is_err());
 }

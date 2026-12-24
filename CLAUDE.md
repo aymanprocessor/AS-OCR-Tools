@@ -22,7 +22,7 @@ I am an experienced full-stack developer who is new to Rust.
 
 - Rust, stable toolchain
 - Tesseract, called as a command-line program through `std::process::Command`
-- `xcap` for screen capture (also saves the PNG)
+- `xcap` for screen capture (also encodes the PNG)
 - `anyhow` for errors
 
 ## Commands
