@@ -4,6 +4,7 @@ pub mod background;
 pub mod bubble;
 pub mod capture;
 pub mod clipboard;
+pub mod detect;
 pub mod hotkey;
 pub mod ocr;
 pub mod popup;

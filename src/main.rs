@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use as_ocr_tools::{
-    background, bubble, capture, clipboard, ocr,
+    background, bubble, capture, clipboard, detect, ocr,
     select::{self, Action, CorrectBubble, Region, Tasks},
     settings::Settings,
     settings_window::{self, Page},
@@ -141,7 +141,22 @@ fn select_on_screen(lang: String, source: Language, settings: &Settings) -> Resu
     // A failure is not reported here: the translation itself will show it.
     std::thread::spawn(translate::preload);
 
+    let is_checked = settings.correct;
     let tasks = Tasks {
+        find_bubbles: Box::new({
+            let screen = screen.clone();
+            move |region| find_bubbles(&screen, region)
+        }),
+        translate_group: Box::new({
+            let screen = screen.clone();
+            move |regions, show, is_needed| {
+                let images = regions
+                    .iter()
+                    .map(|region| crop(&screen, *region))
+                    .collect::<Result<Vec<_>>>()?;
+                bubble::translate_group(&images, source, is_checked, show, is_needed)
+            }
+        }),
         read_text: Box::new({
             let (screen, lang) = (screen.clone(), lang.clone());
             move |region| ocr::extract_text(&crop(&screen, region)?, &lang)
@@ -151,7 +166,7 @@ fn select_on_screen(lang: String, source: Language, settings: &Settings) -> Resu
             let screen = screen.clone();
             move |region, is_needed| bubble::translate(&crop(&screen, region)?, source, is_needed)
         }),
-        correct_bubble: settings.correct.then(|| {
+        correct_bubble: is_checked.then(|| {
             let screen = screen.clone();
             let correct: CorrectBubble = Box::new(move |region, first, is_needed| {
                 bubble::correct(&crop(&screen, region)?, first, source, is_needed)
@@ -168,6 +183,21 @@ fn select_on_screen(lang: String, source: Language, settings: &Settings) -> Resu
         Action::SavePng => save_png(&image),
         Action::CopyText => copy_text(&ocr::extract_text(&image, &lang)?),
     }
+}
+
+/// Returns the bubbles in `region`, also as regions of the screen.
+fn find_bubbles(screen: &RgbaImage, region: Region) -> Result<Vec<Region>> {
+    let image = capture::crop(screen, region.x, region.y, region.width, region.height)?;
+    let bubbles = detect::find_bubbles(&image)?;
+    Ok(bubbles
+        .into_iter()
+        .map(|bubble| Region {
+            x: region.x + bubble.x,
+            y: region.y + bubble.y,
+            width: bubble.width,
+            height: bubble.height,
+        })
+        .collect())
 }
 
 fn crop(screen: &RgbaImage, region: Region) -> Result<Vec<u8>> {

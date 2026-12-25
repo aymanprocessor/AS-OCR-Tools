@@ -213,8 +213,9 @@ impl About {
                 update::open_page(REPOSITORY);
             }
             ui.add_space(6.0);
-            let text = "Inter is used under the SIL Open Font License, and the Phosphor icons \
-                        under the MIT License. Tesseract and Ollama are separate projects.";
+            let text = "Inter is used under the SIL Open Font License, the Phosphor icons under \
+                        the MIT License, and the bubble detector of ogkalu under the Apache \
+                        License 2.0. Tesseract and Ollama are separate projects.";
             ui.label(RichText::new(text).size(12.5).color(theme::MUTED));
         });
     }

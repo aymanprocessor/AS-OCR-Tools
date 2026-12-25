@@ -17,8 +17,8 @@ pub fn capture_screen() -> Result<RgbaImage> {
         .context("could not capture the primary monitor")
 }
 
-/// Cuts a rectangle out of `image` and returns it as PNG bytes.
-pub fn crop_to_png(image: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Result<Vec<u8>> {
+/// Cuts a rectangle out of `image`.
+pub fn crop(image: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Result<RgbaImage> {
     // u64, so that a huge rectangle cannot overflow and look valid.
     let fits = u64::from(x) + u64::from(width) <= u64::from(image.width())
         && u64::from(y) + u64::from(height) <= u64::from(image.height());
@@ -29,9 +29,13 @@ pub fn crop_to_png(image: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -
         image.height()
     );
 
+    Ok(imageops::crop_imm(image, x, y, width, height).to_image())
+}
+
+/// Cuts a rectangle out of `image` and returns it as PNG bytes.
+pub fn crop_to_png(image: &RgbaImage, x: u32, y: u32, width: u32, height: u32) -> Result<Vec<u8>> {
     let mut png = Cursor::new(Vec::new());
-    imageops::crop_imm(image, x, y, width, height)
-        .to_image()
+    crop(image, x, y, width, height)?
         .write_to(&mut png, ImageFormat::Png)
         .context("could not encode the selection as PNG")?;
     Ok(png.into_inner())

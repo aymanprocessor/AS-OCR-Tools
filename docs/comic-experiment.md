@@ -61,10 +61,37 @@ chrF2, a score from 0 to 1. The second one wins if it is at least 0.10 closer.
 The difference comes from the model, not from the program. Even at temperature 0, Ollama can word the
 same image differently in another session. The experiment's own script also gave the new wordings.
 
+## Several bubbles in one selection
+
+58 bubbles in 19 groups. In B and C the model reads each bubble from its own crop, then translates all
+texts in one request.
+
+| | Good | Fixed | Broken | Seconds per group |
+|---|---|---|---|---|
+| A. each bubble alone, with the check | 35 | | | 8.5 |
+| B. together, as numbered lines | 38 | 10 | 7 | 3.4 |
+| C. together, with blank lines between | 38 | 8 | 5 | 3.3 |
+
+- C was chosen: it breaks less, and 13 of 19 groups were the same in a second run, against 11 for B.
+- Most of what C breaks comes from the reader, which can drop a word.
+- With a blank line inside a sentence that goes on in the next bubble, C joined both into one
+  translation. A single line break there keeps two.
+- Through the program: 24 selections with 2 to 22 bubbles, except for one where the detector found
+  only one. The number of translations was right in all of them. 4 bubbles take about 5 seconds and
+  22 take 25.
+
+The detector is the smallest file of `ogkalu/comic-text-and-bubble-detector`
+(`detector-v4-s_int8.onnx`, 11.1 MB), at a threshold of 0.5. Compared with the large model on 37 images
+with 133 texts, it missed a title logo and a poster, and found one extra. It takes 0.2 seconds on the
+CPU. Touching bubbles were always separate.
+
 ## Known limits
 
 - About a third of the bubbles stay wrong, mostly names, idioms and jokes. In most of them both
   translations are wrong, so a comparison cannot help.
-- The model sees one bubble without its context.
+- A bubble that is selected alone is translated without its context.
+- In a group, the order can be wrong when the selection covers more than one panel.
+- "IT'S BEEN SO LONG..." and "...GOOD, AND YOU?" can be two speakers. They still count as one
+  sentence, but each keeps its own translation.
 - In an area without text the model can describe the picture instead of saying that there is no text.
   The card can even show "Corrected" for it.

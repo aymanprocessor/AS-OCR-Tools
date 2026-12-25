@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use xcap::image::{RgbaImage, imageops};
 
-use crate::popup::{Kind, Popup};
+use crate::popup::{Group, Kind, Popup};
 use crate::settings::Settings;
 use crate::theme::{self, ButtonKind};
 
@@ -32,7 +32,7 @@ const ICON_SIZE: f32 = 20.0;
 const BUTTONS: [(&str, &str, Command); 5] = [
     (
         "\u{e16e}",
-        "Translate bubble (Enter)",
+        "Translate bubbles (Enter)",
         Command::Translate(Kind::Bubble),
     ),
     (
@@ -80,6 +80,9 @@ pub struct Region {
 
 type Translate = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
+type FindBubbles = Box<dyn Fn(Region) -> Result<Vec<Region>> + Send + Sync>;
+type TranslateGroup =
+    Box<dyn Fn(&[Region], &dyn Fn(usize, String), &dyn Fn() -> bool) -> Result<()> + Send + Sync>;
 type TranslateBubble = Box<dyn Fn(Region, &dyn Fn() -> bool) -> Result<String> + Send + Sync>;
 pub type CorrectBubble =
     Box<dyn Fn(Region, &str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + Sync>;
@@ -88,6 +91,10 @@ pub type CorrectBubble =
 ///
 /// The bubble functions also receive a function that tells whether the result is still needed.
 pub struct Tasks {
+    /// Returns the bubbles in a region, in reading order.
+    pub find_bubbles: FindBubbles,
+    /// Translates several bubbles. Gives its second argument the index and the translation of each.
+    pub translate_group: TranslateGroup,
     pub translate_bubble: TranslateBubble,
     /// Receives the first translation, and returns a better one if it finds one. Without it the
     /// first translation is not checked.
@@ -267,6 +274,8 @@ impl Selector<'_> {
         let font_error = self.font_error.clone();
         let check_font = move || font_error.map_or(Ok(()), |error| Err(anyhow!(error)));
         let (first, second) = (self.tasks.clone(), self.tasks.clone());
+        let group = self.tasks.clone();
+        let can_show = self.font_error.is_none();
         self.popup = Some(match kind {
             Kind::Text => Popup::start(
                 ctx,
@@ -275,6 +284,7 @@ impl Selector<'_> {
             ),
             Kind::Bubble => Popup::start_bubble(
                 ctx,
+                move || find_group(group, region).filter(|_| can_show),
                 move |is_open| {
                     check_font().and_then(|()| (first.translate_bubble)(region, is_open))
                 },
@@ -418,6 +428,32 @@ impl Selector<'_> {
             );
         }
     }
+}
+
+/// Returns `None` when there are not several bubbles in `region`. It is then translated as one
+/// image, which is also the best that can be done if the search fails.
+fn find_group(tasks: Arc<Tasks>, region: Region) -> Option<Group> {
+    let bubbles = (tasks.find_bubbles)(region).ok()?;
+    (bubbles.len() > 1).then(|| Group {
+        places: bubbles
+            .iter()
+            .map(|bubble| place_in(region, *bubble))
+            .collect(),
+        translate: Box::new(move |show, is_open| (tasks.translate_group)(&bubbles, show, is_open)),
+    })
+}
+
+/// Where `bubble` is in `region`, which goes from (0, 0) to (1, 1).
+fn place_in(region: Region, bubble: Region) -> Rect {
+    let size = vec2(region.width as f32, region.height as f32);
+    let offset = vec2(
+        bubble.x as f32 - region.x as f32,
+        bubble.y as f32 - region.y as f32,
+    );
+    Rect::from_min_size(
+        (offset / size).to_pos2(),
+        vec2(bubble.width as f32, bubble.height as f32) / size,
+    )
 }
 
 impl Drag {
@@ -798,6 +834,58 @@ mod tests {
     }
 
     #[test]
+    fn several_bubbles_are_a_group() {
+        let tasks = |bubbles: Result<Vec<Region>>| {
+            let bubbles = std::sync::Mutex::new(Some(bubbles));
+            Arc::new(Tasks {
+                find_bubbles: Box::new(move |_| bubbles.lock().unwrap().take().unwrap()),
+                translate_group: Box::new(|bubbles, show, _| {
+                    for (index, bubble) in bubbles.iter().enumerate() {
+                        show(index, bubble.x.to_string());
+                    }
+                    Ok(())
+                }),
+                ..tasks()
+            })
+        };
+        let (first, second) = (region(100, 200, 30, 40), region(250, 400, 150, 200));
+        for bubbles in [Ok(vec![]), Ok(vec![first]), Err(anyhow!("no model"))] {
+            assert!(find_group(tasks(bubbles), REGION).is_none());
+        }
+
+        let group = find_group(tasks(Ok(vec![first, second])), REGION).unwrap();
+        assert_eq!(
+            group.places,
+            [
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(0.1, 0.1)),
+                Rect::from_min_max(pos2(0.5, 0.5), pos2(1.0, 1.0)),
+            ]
+        );
+        let shown = std::cell::RefCell::new(Vec::new());
+        (group.translate)(
+            &|index, text| shown.borrow_mut().push((index, text)),
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(
+            shown.into_inner(),
+            [(0, "100".to_owned()), (1, "250".to_owned())]
+        );
+    }
+
+    /// Tasks that need no program and find no bubbles.
+    fn tasks() -> Tasks {
+        Tasks {
+            find_bubbles: Box::new(|_| Ok(Vec::new())),
+            translate_group: Box::new(|_, _, _| panic!("there is no group")),
+            read_text: Box::new(|_| Ok("text".to_owned())),
+            translate: Box::new(|text| Ok(text.to_owned())),
+            translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
+            correct_bubble: None,
+        }
+    }
+
+    #[test]
     fn late_translation_is_ignored_after_the_selection_changes() {
         let image = RgbaImage::new(IMAGE.0, IMAGE.1);
         let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -812,9 +900,7 @@ mod tests {
                     }
                     Ok(format!("{}", region.x))
                 }),
-                translate: Box::new(|text| Ok(text.to_owned())),
-                translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
-                correct_bubble: None,
+                ..tasks()
             }),
             font_error: None,
             text_size: 18.0,
@@ -861,12 +947,7 @@ mod tests {
         let mut outcome = None;
         let mut selector = Selector {
             image: &image,
-            tasks: Arc::new(Tasks {
-                read_text: Box::new(|_| Ok("text".to_owned())),
-                translate: Box::new(|text| Ok(text.to_owned())),
-                translate_bubble: Box::new(|_, _| Ok("bubble".to_owned())),
-                correct_bubble: None,
-            }),
+            tasks: Arc::new(tasks()),
             font_error: None,
             text_size: 18.0,
             after_selecting,

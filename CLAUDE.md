@@ -44,6 +44,7 @@ I am an experienced full-stack developer who is new to Rust.
 - `tray-icon` for the tray icon
 - Ollama on localhost with `translategemma:4b`, for offline translation
 - `ureq` (blocking) and `serde_json` to talk to Ollama, and to GitHub with the TLS of Windows
+- `rten` to run the bubble detector (ONNX) on the CPU. It is pure Rust, so the release stays one file
 - `minisign-verify` to check the signature of an update
 - `anyhow` for errors
 
@@ -69,7 +70,9 @@ default folder under Program Files (each `--lang` needs its
 flowchart LR
     A[Capture screen] --> B[Select area and crop]
     B -->|Translate text: T| C[OCR] --> D[Translate] --> E[Show result]
-    B -->|Translate bubble: by itself, or Enter| F[Translate the image] --> E
+    B -->|Translate bubbles: by itself, or Enter| H[Find the bubbles]
+    H -->|one or none| F[Translate the image] --> E
+    H -->|several| I[Read each, translate together] --> E
     F --> G[Check in the background] -->|only if clearly better| E
 ```
 
@@ -96,7 +99,8 @@ src/
   clipboard.rs   text -> system clipboard (milestone 5)
   arabic.rs      Arabic text -> lines that egui draws correctly (milestone 5)
   translate.rs   text -> translation (milestone 3); also the one function that talks to Ollama
-  bubble.rs      image of one bubble -> translation, then the check
+  bubble.rs      image of one bubble -> translation, then the check; images of a group -> translations
+  detect.rs      image -> the bubbles in it, in reading order
 ```
 
 - `main.rs` only starts the program. Logic lives in modules under `lib.rs`.
@@ -110,8 +114,8 @@ src/
 - The release build has no console. Errors go to a message box, except for an image file, which prints
   to the terminal that started it. PowerShell and cmd do not wait for it, so the prompt can come first.
 - Start command-line programs with `CREATE_NO_WINDOW`, or a console window flashes in that build.
-- `ocr`, `capture`, `select` and `translate` must not depend on each other. `main.rs` gives
-  `select` the OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
+- `ocr`, `capture`, `detect`, `select` and `translate` must not depend on each other. `main.rs` gives
+  `select` the detection, OCR and translation functions as `Tasks`. `bubble` uses only `translate`.
 - The translation starts when the mouse is released (`Selector::finish_drag()`), and again after each
   change of the selection. "After selecting an area" in the settings chooses which one, or none.
 - `select` uses `popup` and `settings`. `settings` uses `popup` only for `Kind`. `popup` uses `clipboard`. `settings_window` uses `settings`, `hotkey`, `startup`, `ocr` and
@@ -197,6 +201,19 @@ src/
 - The same image can get another wording in another session, even at temperature 0. Compare counts
   over many bubbles, not single results.
 - An area without text can get an invented description instead of "No text found".
+
+### Groups of bubbles
+
+- `detect::find_bubbles()` finds text, not outlines. Two or more start group mode; otherwise, or if the
+  detection fails, the whole selection is one bubble.
+- Two bubbles are in one row if they share at least 35% of the height of the shorter one (`SAME_ROW`).
+  This is for one panel; across panels the order can be wrong.
+- `bubble::translate_group()` reads each crop and translates all texts in one request, with a blank
+  line between them. A "..." that goes on in the next bubble gets a single line break instead.
+- The answer must have the same paragraphs and lines as the request. If not, every bubble is
+  translated alone. Never show rows before this check: they could be shifted.
+- A group is not checked by translating back. Only bubbles that are translated alone are.
+- The detector is `assets/bubble-detector.onnx`, inside the program. It adds 16 MB with `rten`.
 
 ## Arabic text in egui
 

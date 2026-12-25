@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use eframe::egui::{
-    self, Align2, CursorIcon, FontId, Galley, Id, Painter, Rect, ScrollArea, Sense, Spinner,
-    UiBuilder, pos2, scroll_area::ScrollBarVisibility, vec2,
+    self, Align2, Color32, CursorIcon, FontId, Galley, Id, Pos2, Rect, ScrollArea, Sense, Spinner,
+    Stroke, UiBuilder, Vec2, pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 
 use crate::{arabic, clipboard, theme};
@@ -25,6 +25,13 @@ const BUTTON_HEIGHT: f32 = 30.0;
 const BUTTON_GAP: f32 = 8.0;
 /// How far the card moves while it appears.
 const SLIDE: f32 = 10.0;
+/// The round number of a bubble, on the bubble and in its row.
+const NUMBER_RADIUS: f32 = 11.0;
+/// Space above and below the text of a row.
+const ROW_PADDING: f32 = 6.0;
+/// Space in a row for the number, to the right of the text.
+const NUMBER_WIDTH: f32 = 2.0 * NUMBER_RADIUS + 18.0;
+const COPIED_ICON: &str = "\u{e182}";
 /// How long a copy button shows its result.
 const COPIED_SECONDS: f64 = 1.5;
 
@@ -54,11 +61,39 @@ pub enum Kind {
     Bubble,
 }
 
-/// The last press of a copy button.
+/// The last thing that was clicked to copy it.
 struct Copied {
-    label: &'static str,
-    result: &'static str,
+    source: CopySource,
+    is_ok: bool,
     time: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CopySource {
+    /// The button with this label.
+    Button(&'static str),
+    /// The row of the bubble with this index.
+    Row(usize),
+}
+
+/// Several bubbles in one selection.
+pub struct Group {
+    /// Where each bubble is, in reading order. The selection goes from (0, 0) to (1, 1).
+    pub places: Vec<Rect>,
+    pub translate: TranslateGroup,
+}
+
+/// Gives its first argument the index of each bubble with its translation. The second one tells
+/// whether the card still exists.
+pub type TranslateGroup = Box<dyn FnOnce(&dyn Fn(usize, String), &dyn Fn() -> bool) -> Result<()>>;
+
+/// One bubble of a group on the card.
+#[derive(Default)]
+struct Row {
+    /// Empty when the bubble has no text.
+    translation: Option<String>,
+    /// Filled the first time the row is drawn with its translation.
+    text: Option<arabic::Paragraph>,
 }
 
 enum Update {
@@ -67,6 +102,10 @@ enum Update {
     Translation(String, Check),
     /// A better translation, or `None` to keep the one on the card.
     Checked(Option<String>),
+    /// The selection has several bubbles, at these places.
+    Group(Vec<Rect>),
+    /// The translation of one of them.
+    Row(usize, String),
     Error(String),
 }
 
@@ -78,6 +117,10 @@ enum State {
         /// Filled the first time the card is drawn.
         text: Option<arabic::Paragraph>,
         check: Check,
+    },
+    Group {
+        places: Vec<Rect>,
+        rows: Vec<Row>,
     },
     Failed(String),
 }
@@ -109,17 +152,27 @@ impl Popup {
         })
     }
 
-    /// Runs `translate` and then `correct` in a background thread. `correct` receives the first
+    /// Runs `find_group` in a background thread, and then the translation of that group. If there is
+    /// none, it runs `translate` and then `correct`. `correct` receives the first
     /// translation and returns a better one, if any. Both can ask whether the card still exists.
     /// Without `correct` the first translation stays.
     pub fn start_bubble(
         ctx: &egui::Context,
+        find_group: impl FnOnce() -> Option<Group> + Send + 'static,
         translate: impl FnOnce(&dyn Fn() -> bool) -> Result<String> + Send + 'static,
         correct: Option<
             impl FnOnce(&str, &dyn Fn() -> bool) -> Result<Option<String>> + Send + 'static,
         >,
     ) -> Self {
         Self::spawn(ctx, Kind::Bubble, State::Translating, |send, is_open| {
+            if let Some(group) = find_group() {
+                send(Update::Group(group.places));
+                let show = |index, text| send(Update::Row(index, text));
+                if let Err(error) = (group.translate)(&show, is_open) {
+                    send(Update::Error(format!("{error:#}")));
+                }
+                return;
+            }
             let first = match translate(is_open) {
                 Ok(text) if text.is_empty() => {
                     return send(Update::Error("No text found".to_owned()));
@@ -202,6 +255,16 @@ impl Popup {
         ui.multiply_opacity(appeared);
         let painter = ui.painter().clone();
         let text_width = WIDTH - 2.0 * PADDING;
+        if let State::Group { places, .. } = &self.state {
+            draw_places(ui, places, selection);
+        }
+        let copied_row = match &self.copied {
+            Some(copied) if now - copied.time < COPIED_SECONDS => match copied.source {
+                CopySource::Row(index) => Some((index, copied.is_ok)),
+                CopySource::Button(_) => None,
+            },
+            _ => None,
+        };
         let mut is_new = false;
         let body = match &mut self.state {
             State::Reading => Body::Loading("Reading text…"),
@@ -216,6 +279,15 @@ impl Popup {
                 Body::Arabic(text.get_or_insert_with(|| {
                     arabic::layout(&painter, translation, text_size, text_width)
                 }))
+            }
+            State::Group { rows, .. } => {
+                for row in rows.iter_mut() {
+                    if let (Some(translation), None) = (&row.translation, &row.text) {
+                        let width = text_width - NUMBER_WIDTH;
+                        row.text = Some(arabic::layout(&painter, translation, text_size, width));
+                    }
+                }
+                Body::Rows(rows, copied_row)
             }
             State::Failed(message) => Body::Error(painter.layout(
                 message.clone(),
@@ -237,7 +309,12 @@ impl Popup {
         let body_rect = Rect::from_min_max(inside.min, pos2(inside.right(), buttons_top - PADDING));
         let text_appeared = theme::progress(ui.ctx(), self.text_since);
         let is_moving = moving_height != height;
-        body.draw(ui, body_rect, is_new, text_appeared, is_moving);
+        let clicked = body.draw(ui, body_rect, is_new, text_appeared, is_moving);
+        if let (Some(index), State::Group { rows, .. }) = (clicked, &self.state)
+            && let Some(text) = &rows[index].translation
+        {
+            self.copied = Some(copy(ui, CopySource::Row(index), text));
+        }
         let close = self.draw_buttons(ui, inside, buttons_top);
         (card, close)
     }
@@ -266,9 +343,21 @@ impl Popup {
                     self.copied = None;
                 }
                 Ok(Update::Checked(None)) => self.end_check(),
+                Ok(Update::Group(places)) => {
+                    let rows = places.iter().map(|_| Row::default()).collect();
+                    self.state = State::Group { places, rows };
+                }
+                Ok(Update::Row(index, translation)) => {
+                    if let State::Group { rows, .. } = &mut self.state
+                        && let Some(row) = rows.get_mut(index)
+                    {
+                        row.translation = Some(translation);
+                    }
+                }
                 Ok(Update::Error(message)) => self.state = State::Failed(message),
                 Err(TryRecvError::Disconnected)
-                    if matches!(self.state, State::Reading | State::Translating) =>
+                    if matches!(self.state, State::Reading | State::Translating)
+                        || self.has_unfinished_rows() =>
                 {
                     self.state = State::Failed("the translation stopped unexpectedly".to_owned());
                 }
@@ -279,6 +368,12 @@ impl Popup {
                 Err(TryRecvError::Empty) => return,
             }
         }
+    }
+
+    /// Whether this is a group with a bubble that has no result yet.
+    fn has_unfinished_rows(&self) -> bool {
+        matches!(&self.state, State::Group { rows, .. }
+            if rows.iter().any(|row| row.translation.is_none()))
     }
 
     /// Removes "Checking…", if it is there.
@@ -293,50 +388,48 @@ impl Popup {
     /// Returns whether Close was clicked.
     fn draw_buttons(&mut self, ui: &egui::Ui, inside: Rect, top: f32) -> bool {
         let now = ui.input(|input| input.time);
-        let (translation, check) = match &self.state {
+        let (first, note) = match &self.state {
             State::Done {
                 translation, check, ..
-            } => (Some(translation), *check),
-            _ => (None, Check::None),
-        };
-        let mut left = inside.left();
-        for (label, width, text) in [
-            ("Copy translation", 124.0, translation),
-            ("Copy original", 106.0, self.original.as_ref()),
-        ] {
-            if label == "Copy original" && self.kind == Kind::Bubble {
-                continue;
+            } => {
+                let note = match check {
+                    Check::None => None,
+                    Check::Running => Some(("Checking…", theme::MUTED)),
+                    Check::Corrected => Some(("Corrected", theme::SUCCESS)),
+                };
+                (("Copy translation", 124.0, Some(translation.clone())), note)
             }
+            State::Group { rows, .. } => {
+                let text = all_rows(rows);
+                let note = text.is_none().then_some(("Translating…", theme::MUTED));
+                (("Copy all", 78.0, text), note)
+            }
+            _ => (("Copy translation", 124.0, None), None),
+        };
+        let original = ("Copy original", 106.0, self.original.clone());
+        let buttons = [Some(first), (self.kind == Kind::Text).then_some(original)];
+
+        let mut left = inside.left();
+        for (label, width, text) in buttons.into_iter().flatten() {
             let rect = Rect::from_min_size(pos2(left, top), vec2(width, BUTTON_HEIGHT));
             left += width + BUTTON_GAP;
+            let source = CopySource::Button(label);
             let shown = match &self.copied {
-                Some(copied) if copied.label == label && now - copied.time < COPIED_SECONDS => {
-                    copied.result
+                Some(copied) if copied.source == source && now - copied.time < COPIED_SECONDS => {
+                    if copied.is_ok {
+                        "Copied"
+                    } else {
+                        "Copy failed"
+                    }
                 }
                 _ => label,
             };
             if button(ui, rect, label, shown, text.is_some())
                 && let Some(text) = text
             {
-                let result = match clipboard::copy(text) {
-                    Ok(()) => "Copied",
-                    Err(_) => "Copy failed",
-                };
-                self.copied = Some(Copied {
-                    label,
-                    result,
-                    time: now,
-                });
-                // Draws again when the result must disappear.
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(COPIED_SECONDS));
+                self.copied = Some(copy(ui, source, &text));
             }
         }
-        let note = match check {
-            Check::None => None,
-            Check::Running => Some(("Checking…", theme::MUTED)),
-            Check::Corrected => Some(("Corrected", theme::SUCCESS)),
-        };
         if let Some((text, color)) = note {
             ui.painter().text(
                 pos2(left + 4.0, top + BUTTON_HEIGHT / 2.0),
@@ -354,11 +447,137 @@ impl Popup {
     }
 }
 
+/// Every translation of a group in order, one on each line, once the last one is there.
+fn all_rows(rows: &[Row]) -> Option<String> {
+    let texts: Option<Vec<&str>> = rows.iter().map(|row| row.translation.as_deref()).collect();
+    let texts: Vec<&str> = texts?.into_iter().filter(|text| !text.is_empty()).collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+fn copy(ui: &egui::Ui, source: CopySource, text: &str) -> Copied {
+    // Draws again when the result must disappear.
+    ui.ctx()
+        .request_repaint_after(Duration::from_secs_f64(COPIED_SECONDS));
+    Copied {
+        source,
+        is_ok: clipboard::copy(text).is_ok(),
+        time: ui.input(|input| input.time),
+    }
+}
+
+/// Draws the number of each bubble at the top left of its text.
+fn draw_places(ui: &egui::Ui, places: &[Rect], selection: Rect) {
+    for (index, place) in places.iter().enumerate() {
+        let corner = selection.min + place.min.to_vec2() * selection.size();
+        // The number must not cover the start of the text, nor leave the selection.
+        let center = corner
+            .max(selection.min + Vec2::splat(NUMBER_RADIUS))
+            .min(selection.max - Vec2::splat(NUMBER_RADIUS));
+        draw_number(ui, center, index);
+    }
+}
+
+fn draw_number(ui: &egui::Ui, center: Pos2, index: usize) {
+    let text = (index + 1).to_string();
+    draw_circle(
+        ui,
+        center,
+        &text,
+        theme::bold(12.0),
+        theme::accent(ui),
+        theme::on_accent(ui),
+    );
+}
+
+fn draw_circle(
+    ui: &egui::Ui,
+    center: Pos2,
+    text: &str,
+    font: FontId,
+    fill: Color32,
+    text_color: Color32,
+) {
+    let painter = ui.painter();
+    let border = Stroke::new(1.5, theme::BACKGROUND);
+    painter.circle(center, NUMBER_RADIUS, fill, border);
+    painter.text(center, Align2::CENTER_CENTER, text, font, text_color);
+}
+
 /// What the card shows above its buttons.
 enum Body<'a> {
     Loading(&'a str),
     Arabic(&'a arabic::Paragraph),
+    /// The bubbles of a group, and the row that was just copied with whether that worked.
+    Rows(&'a [Row], Option<(usize, bool)>),
     Error(Arc<Galley>),
+}
+
+impl Row {
+    fn height(&self) -> f32 {
+        let text = self.text.as_ref().map_or(0.0, arabic::Paragraph::height);
+        text.max(2.0 * NUMBER_RADIUS) + 2.0 * ROW_PADDING
+    }
+
+    /// Returns whether the row was clicked. `copied` tells whether the text was just copied, or
+    /// could not be.
+    fn draw(&self, ui: &egui::Ui, rect: Rect, index: usize, copied: Option<bool>) -> bool {
+        let has_text = self
+            .translation
+            .as_ref()
+            .is_some_and(|text| !text.is_empty());
+        let mut clicked = false;
+        if has_text {
+            let response = ui
+                .interact(rect, Id::unique("bubble row").with(index), Sense::CLICK)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            theme::button(ui, rect, &response, theme::ButtonKind::Flat);
+            clicked = response.clicked();
+        }
+
+        let first_line = rect.top() + ROW_PADDING + NUMBER_RADIUS;
+        let center = pos2(rect.right() - ROW_PADDING - NUMBER_RADIUS, first_line);
+        match copied {
+            Some(true) => draw_circle(
+                ui,
+                center,
+                COPIED_ICON,
+                theme::icon(14.0),
+                theme::SUCCESS,
+                theme::text_on(theme::SUCCESS),
+            ),
+            Some(false) => draw_circle(
+                ui,
+                center,
+                "!",
+                theme::bold(12.0),
+                theme::ERROR,
+                theme::text_on(theme::ERROR),
+            ),
+            None => draw_number(ui, center, index),
+        }
+
+        let text_right = rect.right() - NUMBER_WIDTH;
+        match &self.text {
+            Some(text) if has_text => {
+                let top = rect.center().y - text.height() / 2.0;
+                text.draw(ui.painter(), pos2(text_right, top), theme::TEXT);
+            }
+            _ => {
+                let text = match self.translation {
+                    Some(_) => "No text found",
+                    None => "…",
+                };
+                ui.painter().text(
+                    pos2(text_right, first_line),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    FontId::proportional(14.0),
+                    theme::MUTED,
+                );
+            }
+        }
+        clicked
+    }
 }
 
 impl Body<'_> {
@@ -366,10 +585,12 @@ impl Body<'_> {
         match self {
             Body::Loading(_) => LOADING_HEIGHT,
             Body::Arabic(text) => text.height(),
+            Body::Rows(rows, _) => rows.iter().map(Row::height).sum(),
             Body::Error(text) => text.rect.height(),
         }
     }
 
+    /// Returns the index of the row that was clicked, if any.
     fn draw(
         &self,
         ui: &mut egui::Ui,
@@ -377,7 +598,7 @@ impl Body<'_> {
         scroll_to_top: bool,
         opacity: f32,
         is_moving: bool,
-    ) {
+    ) -> Option<usize> {
         if let Body::Loading(label) = self {
             let spinner =
                 Rect::from_center_size(pos2(rect.left() + 10.0, rect.center().y), vec2(18.0, 18.0));
@@ -391,7 +612,7 @@ impl Body<'_> {
                 FontId::proportional(15.0),
                 theme::TEXT,
             );
-            return;
+            return None;
         }
 
         // Wider than the text, so that the scroll bar is in the padding and not on the text.
@@ -411,19 +632,39 @@ impl Body<'_> {
             area.show(ui, |ui| {
                 let size = vec2(rect.width(), self.height());
                 let (content, _) = ui.allocate_exact_size(size, Sense::hover());
-                self.draw_text(ui.painter(), content);
-            });
-        });
+                self.draw_content(ui, content)
+            })
+            .inner
+        })
+        .inner
     }
 
-    fn draw_text(&self, painter: &Painter, content: Rect) {
+    fn draw_content(&self, ui: &egui::Ui, content: Rect) -> Option<usize> {
         match self {
-            Body::Loading(_) => {}
+            Body::Loading(_) => None,
             Body::Error(text) => {
-                painter.galley(content.min, text.clone(), theme::ERROR);
+                ui.painter().galley(content.min, text.clone(), theme::ERROR);
+                None
             }
             Body::Arabic(text) => {
-                text.draw(painter, content.right_top(), theme::TEXT);
+                text.draw(ui.painter(), content.right_top(), theme::TEXT);
+                None
+            }
+            Body::Rows(rows, copied) => {
+                let mut clicked = None;
+                let mut top = content.top();
+                for (index, row) in rows.iter().enumerate() {
+                    let size = vec2(content.width(), row.height());
+                    let rect = Rect::from_min_size(pos2(content.left(), top), size);
+                    top = rect.bottom();
+                    let copied = copied
+                        .filter(|(copied, _)| *copied == index)
+                        .map(|(_, is_ok)| is_ok);
+                    if row.draw(ui, rect, index, copied) {
+                        clicked = Some(index);
+                    }
+                }
+                clicked
             }
         }
     }
@@ -561,15 +802,17 @@ mod tests {
 
     /// Waits until the thread of `popup` has nothing more to send.
     fn wait(mut popup: Popup) -> Popup {
-        while matches!(
-            popup.state,
-            State::Reading
-                | State::Translating
-                | State::Done {
-                    check: Check::Running,
-                    ..
-                }
-        ) {
+        while popup.has_unfinished_rows()
+            || matches!(
+                popup.state,
+                State::Reading
+                    | State::Translating
+                    | State::Done {
+                        check: Check::Running,
+                        ..
+                    }
+            )
+        {
             thread::sleep(Duration::from_millis(1));
             popup.receive();
         }
@@ -583,6 +826,7 @@ mod tests {
         let ctx = egui::Context::default();
         let popup = wait(Popup::start_bubble(
             &ctx,
+            || None,
             |_| Ok("first".into()),
             Some(correct),
         ));
@@ -616,6 +860,7 @@ mod tests {
         let (release, wait) = mpsc::channel::<()>();
         let mut popup = Popup::start_bubble(
             &egui::Context::default(),
+            || None,
             |_| Ok("first".into()),
             Some(move |_: &str, _: &dyn Fn() -> bool| {
                 let _ = wait.recv();
@@ -636,7 +881,12 @@ mod tests {
     #[test]
     fn card_without_a_check_ends_with_the_first_translation() {
         let never = false.then_some(|_: &str, _: &dyn Fn() -> bool| Ok(None));
-        let popup = Popup::start_bubble(&egui::Context::default(), |_| Ok("first".into()), never);
+        let popup = Popup::start_bubble(
+            &egui::Context::default(),
+            || None,
+            |_| Ok("first".into()),
+            never,
+        );
         let update = popup.updates.recv().unwrap();
         assert!(matches!(update, Update::Translation(text, Check::None) if text == "first"));
         assert!(popup.updates.recv().is_err(), "there is no second update");
@@ -647,6 +897,7 @@ mod tests {
         let (sender, seen) = mpsc::channel();
         let popup = Popup::start_bubble(
             &egui::Context::default(),
+            || None,
             |_| Ok("first".into()),
             Some(move |_: &str, is_open: &dyn Fn() -> bool| {
                 let _ = sender.send(is_open());
@@ -670,6 +921,7 @@ mod tests {
         assert!(
             wait(Popup::start_bubble(
                 &ctx,
+                || None,
                 |_| anyhow::bail!("no Ollama"),
                 Some(unused)
             ))
@@ -678,11 +930,67 @@ mod tests {
         assert!(
             wait(Popup::start_bubble(
                 &ctx,
+                || None,
                 |_| Ok(String::new()),
                 Some(unused)
             ))
             .has_failed()
         );
+    }
+
+    /// A card for `count` bubbles, once `translate` has ended.
+    fn finished_group(
+        count: usize,
+        translate: impl FnOnce(&dyn Fn(usize, String), &dyn Fn() -> bool) -> Result<()> + Send + 'static,
+    ) -> Popup {
+        let unused = |_: &str, _: &dyn Fn() -> bool| panic!("must not run");
+        wait(Popup::start_bubble(
+            &egui::Context::default(),
+            move || {
+                Some(Group {
+                    places: vec![Rect::ZERO; count],
+                    translate: Box::new(translate),
+                })
+            },
+            |_| panic!("must not run"),
+            Some(unused),
+        ))
+    }
+
+    #[test]
+    fn group_has_one_row_for_each_bubble() {
+        let popup = finished_group(3, |show, _| {
+            for (index, text) in [(1, ""), (0, "أ"), (2, "ج")] {
+                show(index, text.to_owned());
+            }
+            Ok(())
+        });
+        let State::Group { rows, .. } = &popup.state else {
+            panic!("the rows are gone");
+        };
+        let texts: Vec<_> = rows.iter().map(|row| row.translation.as_deref()).collect();
+        assert_eq!(texts, [Some("أ"), Some(""), Some("ج")]);
+        assert_eq!(all_rows(rows).as_deref(), Some("أ\nج"));
+    }
+
+    #[test]
+    fn copy_all_waits_for_every_bubble() {
+        let row = |text: Option<&str>| Row {
+            translation: text.map(str::to_owned),
+            text: None,
+        };
+        assert_eq!(all_rows(&[row(Some("أ")), row(None)]), None);
+        assert_eq!(all_rows(&[row(Some(""))]), None);
+    }
+
+    #[test]
+    fn failed_group_is_an_error() {
+        let failed = finished_group(2, |show, _| {
+            show(0, "أ".to_owned());
+            anyhow::bail!("no Ollama")
+        });
+        assert!(failed.has_failed());
+        assert!(finished_group(2, |_, _| panic!("expected in this test")).has_failed());
     }
 
     #[test]

@@ -23,7 +23,7 @@ hash with `SHA256SUMS.txt` if you want to be sure.
 | Key | Action |
 |---|---|
 | Ctrl+Alt+T | Select an area, from any program |
-| Enter | Translate the bubble, or try again after an error |
+| Enter | Translate the bubbles, or try again after an error |
 | T | Translate plain text |
 | Ctrl+C | Copy the text |
 | Ctrl+S | Save as PNG |
@@ -31,6 +31,10 @@ hash with `SHA256SUMS.txt` if you want to be sure.
 
 The bubble is translated as soon as you release the mouse. Settings > Translation can change this to
 plain text, or to nothing until you press a key.
+
+You can also select a panel with several bubbles. Each one gets a number, and the card shows its
+translation next to the same number. Click a translation to copy it. Select one panel at a time: across
+panels, the order of the bubbles can be wrong.
 
 Settings and Quit are in the menu of the icon. Only the primary monitor is captured.
 
@@ -40,5 +44,7 @@ Settings and Quit are in the menu of the icon. Only the primary monitor is captu
 
 ## License
 
-[MIT](LICENSE). The Inter font is under the [SIL Open Font License](assets/Inter-LICENSE.txt), and the
-Phosphor icons are under the [MIT License](assets/Phosphor-LICENSE.txt).
+[MIT](LICENSE). The Inter font is under the [SIL Open Font License](assets/Inter-LICENSE.txt), the
+Phosphor icons are under the [MIT License](assets/Phosphor-LICENSE.txt), and the
+[bubble detector](https://huggingface.co/ogkalu/comic-text-and-bubble-detector) is under the
+[Apache License 2.0](assets/bubble-detector-LICENSE.txt).
