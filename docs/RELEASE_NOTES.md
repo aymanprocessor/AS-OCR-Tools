@@ -2,6 +2,16 @@
 
 The workflow puts the part about a version on its release page.
 
+## 0.3.0
+
+- Select a panel with several bubbles, and each one gets its own translation. The bubbles and the
+  translations have the same numbers. The bubbles are translated together, so each one has the context
+  of the others.
+- Click a translation to copy it, or use *Copy all*.
+- Select one panel at a time: across panels, the order of the bubbles can be wrong.
+- The program is about 16 MB larger, because it now contains the model that finds the bubbles. It
+  runs on your computer, like the translation.
+
 ## 0.2.3
 
 - The translation of a bubble starts by itself when you release the mouse. Move or resize the
